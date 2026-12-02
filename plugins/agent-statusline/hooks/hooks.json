@@ -1,1 +1,1 @@
-{ "modules": ["./agent-row.ts"] }
+{ "modules": ["./register.ts"] }

@@ -1,4 +1,4 @@
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, On } from 'claude-code'
 
 // Claude Code agent-panel rows, drawn by `statusline subagents` (SPEC
 // REQ-SL-004B). This replaces the deprecated `subagentStatusLine` setting: the
@@ -35,7 +35,7 @@ type SubagentTask = {
 const CACHE_LIMIT = 256
 const cache = new Map<string, string | undefined>()
 
-export const register: Register = on => {
+export function registerAgentRow(on: On): void {
   on('ui.render', { component: 'AgentRow' }, async ($, e, next) => {
     const p = e.props
     const task: SubagentTask = {

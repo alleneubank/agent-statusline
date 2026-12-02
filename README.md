@@ -65,6 +65,12 @@ Code: its `hooks/agent-row.ts` mod draws each agent-panel row with the
 `subagents` subcommand, finding the binary the same way the activity hooks do
 (below). No setting is needed.
 
+The same plugin's `hooks/auto-compact.ts` mod reports Claude Code's own
+auto-compact threshold to `statusline auto-compact`, so the context gauge
+counts down to the exact point Claude Code compacts, including served
+defaults and `/autocompact` changes the statusline payload does not carry.
+Without the plugin the gauge derives the threshold from env and settings.
+
 Claude Code deprecated the `subagentStatusLine` setting in favor of mods; remove
 it once the plugin is enabled, or both draw the row and the mod wins.
 

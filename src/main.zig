@@ -796,11 +796,11 @@ const default_debug_log_path: []const u8 = "/tmp/statusline-debug.log";
 
 const version_string: []const u8 = @import("build_options").version;
 
-/// How one invocation behaves. `render`, `activity_hook`, and `subagents`
-/// consume stdin; `version` and `help` must not, because they are typed at a
+/// How one invocation behaves. `render`, `activity_hook`,
+/// `auto_compact_report`, and `subagents` consume stdin; `version` and `help` must not, because they are typed at a
 /// terminal where nothing will ever arrive on fd 0 and the read would hang
 /// forever.
-const RunMode = enum { render, activity_hook, subagents, version, help };
+const RunMode = enum { render, activity_hook, auto_compact_report, subagents, version, help };
 
 /// Claim an argument as a mode-selecting flag, or return null to leave it for
 /// the render-mode parser. Kept separate from the argument loop so the claimed
@@ -819,6 +819,8 @@ const help_text: []const u8 =
     \\  statusline [--debug]              Render a status line from JSON on stdin.
     \\  statusline activity-hook <event>  Record a prompt/idle activity event.
     \\  statusline subagents              Render Claude Code subagent panel rows.
+    \\  statusline auto-compact           Record Claude Code's auto-compact
+    \\                                    threshold for a session.
     \\  statusline --version, -V          Print the version and exit.
     \\  statusline --help, -h             Print this help and exit.
     \\
@@ -832,7 +834,10 @@ const help_text: []const u8 =
     \\
     \\Context gauge:
     \\  The bar fills against the auto-compact ceiling, not the model's full
-    \\  context window, because auto-compact is what actually ends the session:
+    \\  context window, because auto-compact is what actually ends the session.
+    \\  With the bundled Claude Code plugin enabled, the ceiling is the
+    \\  threshold Claude Code itself reports (statusline auto-compact). Until
+    \\  that report lands, or without the plugin, it is derived:
     \\
     \\    ceiling = resolved window - min(max output tokens, 20000) - 13000
     \\
@@ -840,8 +845,12 @@ const help_text: []const u8 =
     \\  a bigger window does not buy a bigger buffer. The resolved window is:
     \\
     \\    1. CLAUDE_CODE_AUTO_COMPACT_WINDOW   env var, wins outright
-    \\    2. autoCompactWindow                 from the settings file below
-    \\    3. context_window.context_window_size from the stdin payload
+    \\    2. modelSettings.<model>.autoCompactWindow, then the top-level
+    \\       autoCompactWindow, from the settings file below (/autocompact
+    \\       saves the per-model form)
+    \\    3. Claude Code's default: 400000 on a 1M-token model, which is
+    \\       also what "auto" means
+    \\    4. context_window.context_window_size from the stdin payload
     \\
     \\  A configured window is clamped to the model's window and values under
     \\  100000 are ignored, matching what the client itself honors. If the gauge
@@ -959,6 +968,24 @@ const default_context_window_size: i64 = 200_000;
 /// rejected rather than clamped, matching the client's own settings validation.
 const auto_compact_window_min: i64 = 100_000;
 
+/// Model window at and above which Claude Code compacts early by default.
+const claude_code_long_context_window: f64 = 1_000_000.0;
+
+/// Window Claude Code compacts at on a long-context model when no
+/// `autoCompactWindow` is configured or it is set to "auto" (2.1.334 ships it
+/// as the built-in fallback and announces "Autocompact now defaults to
+/// {size} tokens"). A server-served per-model default can replace it; the
+/// statusline payload does not carry that value, so this fallback stands in.
+const claude_code_long_context_auto_window: i64 = 400_000;
+
+/// Which window applies when no auto-compact window is configured.
+const UnconfiguredWindow = enum {
+    /// The model's own window, for producers with no early-compact default.
+    model_window,
+    /// Claude Code's default: early compaction on long-context models.
+    claude_code_default,
+};
+
 /// The token count at which the client auto-compacts, and the two inputs that
 /// move it. Resolved once per render so every usage path divides by the same
 /// number.
@@ -970,19 +997,38 @@ const auto_compact_window_min: i64 = 100_000;
 /// model with `autoCompactWindow` 400_000 the ceiling is 367_000, which the
 /// client corroborates by reporting a 33k "Autocompact buffer" in `/context`.
 const ContextCeiling = struct {
-    /// Configured auto-compact window; `null` leaves the model's own window in force.
+    /// Configured auto-compact window; `null` defers to `unconfigured`.
     auto_compact_window: ?i64 = null,
+    /// Window in force when nothing is configured (or the setting is "auto").
+    unconfigured: UnconfiguredWindow = .model_window,
+    /// The client's own reported decision; when present it is the ceiling and
+    /// every field above is a fallback.
+    reported: ?AutoCompactState = null,
     /// Producer-declared auto-compact mode; renders "(auto)" beside the gauge.
     auto_compact_enabled: ?bool = null,
     /// The client's max-output allowance, already capped at its own ceiling.
     output_reserve: i64 = auto_compact_output_reserve_max,
 
     fn tokens(self: ContextCeiling, window_size: f64) f64 {
+        if (self.reported) |reported| {
+            if (reported.enabled) {
+                if (reported.threshold) |threshold| return @floatFromInt(threshold);
+            } else {
+                // With auto-compact off the client shows the share of the whole
+                // window in use; there is no reserve to count down to.
+                return window_size;
+            }
+        }
         const resolved = if (self.auto_compact_window) |configured|
             // The client never lets a configured window exceed what the model holds.
             @min(window_size, @as(f64, @floatFromInt(configured)))
-        else
-            window_size;
+        else switch (self.unconfigured) {
+            .model_window => window_size,
+            .claude_code_default => if (window_size >= claude_code_long_context_window)
+                @min(window_size, @as(f64, @floatFromInt(claude_code_long_context_auto_window)))
+            else
+                window_size,
+        };
         const reserve: f64 = @floatFromInt(self.output_reserve + auto_compact_headroom_tokens);
         return resolved - reserve;
     }
@@ -1017,10 +1063,80 @@ fn parseAutoCompactWindow(raw: []const u8) ?i64 {
     return value;
 }
 
-/// Read `autoCompactWindow` from a Claude Code settings file. The live settings
-/// file is generated from every configuration layer, so whatever it holds is the
-/// effective value; no layer merging is repeated here.
-fn readAutoCompactWindowFromSettings(allocator: Allocator, io: std.Io, path: []const u8) ?i64 {
+/// What one settings file says about the auto-compact window.
+const AutoCompactSetting = union(enum) {
+    /// "auto": the client's own default for the model.
+    auto,
+    tokens: i64,
+
+    /// `null` when the value is absent or one the client rejects.
+    fn fromJson(value: std.json.Value) ?AutoCompactSetting {
+        return switch (value) {
+            .string => |text| if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, text, " \t\r\n"), "auto")) .auto else null,
+            .integer => |tokens| if (tokens >= auto_compact_window_min) .{ .tokens = tokens } else null,
+            else => null,
+        };
+    }
+};
+
+/// Strip the spellings Claude Code folds onto one canonical model name: a
+/// Bedrock/Vertex prefix before `claude-`, a `[1m]` tag, an `@`/`:` version
+/// suffix, a `-v<digits>` revision, and a `-YYYYMMDD` date.
+fn canonicalModelName(id: []const u8) []const u8 {
+    var name = id;
+    if (std.mem.indexOf(u8, name, "claude-")) |start| name = name[start..];
+    if (std.mem.indexOfAny(u8, name, "[@:")) |cut| name = name[0..cut];
+    if (std.mem.lastIndexOfScalar(u8, name, '-')) |dash| {
+        const tail = name[dash + 1 ..];
+        const is_revision = tail.len > 1 and tail[0] == 'v' and allDigits(tail[1..]);
+        if (is_revision) name = name[0..dash];
+    }
+    if (std.mem.lastIndexOfScalar(u8, name, '-')) |dash| {
+        const tail = name[dash + 1 ..];
+        if (tail.len == 8 and allDigits(tail)) name = name[0..dash];
+    }
+    return name;
+}
+
+fn allDigits(text: []const u8) bool {
+    for (text) |char| if (!std.ascii.isDigit(char)) return false;
+    return text.len > 0;
+}
+
+/// Resolve the auto-compact setting a settings document holds for a model.
+/// Within one file a `modelSettings.<model>.autoCompactWindow` entry replaces
+/// the top-level `autoCompactWindow`; an exact key beats a canonical match.
+fn autoCompactSettingFor(root: std.json.Value, model_id: ?[]const u8) ?AutoCompactSetting {
+    const settings = switch (root) {
+        .object => |object| object,
+        else => return null,
+    };
+    if (model_id) |id| per_model: {
+        const model_settings = switch (settings.get("modelSettings") orelse break :per_model) {
+            .object => |object| object,
+            else => break :per_model,
+        };
+        var canonical_match: ?AutoCompactSetting = null;
+        var entries = model_settings.iterator();
+        while (entries.next()) |entry| {
+            const window = switch (entry.value_ptr.*) {
+                .object => |object| object.get("autoCompactWindow") orelse continue,
+                else => continue,
+            };
+            const setting = AutoCompactSetting.fromJson(window) orelse continue;
+            if (std.mem.eql(u8, entry.key_ptr.*, id)) return setting;
+            const same_model = std.mem.eql(u8, canonicalModelName(entry.key_ptr.*), canonicalModelName(id));
+            if (same_model and canonical_match == null) canonical_match = setting;
+        }
+        if (canonical_match) |setting| return setting;
+    }
+    return AutoCompactSetting.fromJson(settings.get("autoCompactWindow") orelse return null);
+}
+
+/// Read the auto-compact setting for a model from a Claude Code settings file.
+/// The live settings file is generated from every configuration layer, so
+/// whatever it holds is the effective value; no layer merging is repeated here.
+fn readAutoCompactSetting(allocator: Allocator, io: std.Io, path: []const u8, model_id: ?[]const u8) ?AutoCompactSetting {
     var file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch return null;
     defer file.close(io);
 
@@ -1029,17 +1145,9 @@ fn readAutoCompactWindowFromSettings(allocator: Allocator, io: std.Io, path: []c
     const content = readAllAlloc(allocator, &file_reader.interface) catch return null;
     defer allocator.free(content);
 
-    const parsed = std.json.parseFromSlice(
-        struct { autoCompactWindow: ?i64 = null },
-        allocator,
-        content,
-        .{ .ignore_unknown_fields = true },
-    ) catch return null;
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, content, .{}) catch return null;
     defer parsed.deinit();
-
-    const value = parsed.value.autoCompactWindow orelse return null;
-    if (value < auto_compact_window_min) return null;
-    return value;
+    return autoCompactSettingFor(parsed.value, model_id);
 }
 
 /// Pick the context usage a payload can support, given the resolved ceiling.
@@ -1806,6 +1914,82 @@ fn handleActivityHook(
     }
 }
 
+/// Claude Code's own auto-compact decision for a session, as its mods API
+/// reports it (`$.session.usage({ breakdown })`). It already folds in every
+/// input the client weighs — env, settings, `/autocompact`, served defaults,
+/// experiments — so when present it replaces the renderer's own resolution.
+const AutoCompactState = struct {
+    enabled: bool,
+    /// Token count at which compaction runs; absent when it is off.
+    threshold: ?i64 = null,
+};
+
+/// What the plugin's mod sends `statusline auto-compact` on stdin.
+const AutoCompactReport = struct {
+    session_id: []const u8,
+    auto_compact: AutoCompactState,
+};
+
+fn autoCompactStatePath(allocator: Allocator, state_dir: []const u8, session_id: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(allocator, "{s}/{x}.auto-compact.json", .{ state_dir, activitySessionHash(session_id) });
+}
+
+fn parseAutoCompactState(allocator: Allocator, content: []const u8) ?AutoCompactState {
+    const parsed = json.parseFromSlice(AutoCompactState, allocator, content, .{
+        .ignore_unknown_fields = true,
+    }) catch return null;
+    defer parsed.deinit();
+    return parsed.value;
+}
+
+fn readAutoCompactState(allocator: Allocator, io: std.Io, state_dir: ?[]const u8, session_id: ?[]const u8) ?AutoCompactState {
+    const dir = state_dir orelse return null;
+    const id = session_id orelse return null;
+    if (id.len == 0) return null;
+    const path = autoCompactStatePath(allocator, dir, id) catch return null;
+    defer allocator.free(path);
+
+    var file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch return null;
+    defer file.close(io);
+    var file_buffer: [256]u8 = undefined;
+    var file_reader = file.readerStreaming(io, &file_buffer);
+    const content = readAllAlloc(allocator, &file_reader.interface) catch return null;
+    defer allocator.free(content);
+    return parseAutoCompactState(allocator, content);
+}
+
+/// Store a reported auto-compact state for the render path. Written to a
+/// temporary file and renamed, so a concurrent render never reads half of it.
+fn recordAutoCompactReport(allocator: Allocator, io: std.Io, state_dir: ?[]const u8, report_json: []const u8) void {
+    const dir = state_dir orelse return;
+    const parsed = json.parseFromSlice(AutoCompactReport, allocator, report_json, .{
+        .ignore_unknown_fields = true,
+    }) catch return;
+    defer parsed.deinit();
+    const report = parsed.value;
+    if (report.session_id.len == 0) return;
+
+    std.Io.Dir.cwd().createDirPath(io, dir) catch return;
+    const path = autoCompactStatePath(allocator, dir, report.session_id) catch return;
+    defer allocator.free(path);
+    const tmp_path = std.fmt.allocPrint(allocator, "{s}.tmp.{d}", .{ path, currentUnixSeconds() }) catch return;
+    defer allocator.free(tmp_path);
+
+    {
+        const file = std.Io.Dir.createFileAbsolute(io, tmp_path, .{}) catch return;
+        defer file.close(io);
+        var file_buffer: [256]u8 = undefined;
+        var file_writer = file.writer(io, &file_buffer);
+        const writer = &file_writer.interface;
+        json.Stringify.value(report.auto_compact, .{}, writer) catch return;
+        writer.writeAll("\n") catch return;
+        writer.flush() catch return;
+    }
+    std.Io.Dir.renameAbsolute(tmp_path, path, io) catch {
+        std.Io.Dir.deleteFileAbsolute(io, tmp_path) catch {};
+    };
+}
+
 fn activityDisplay(state: ActivityState) ?struct { emoji: []const u8, seconds: i64 } {
     return switch (state.state) {
         .working => if (state.last_prompt_at) |seconds| .{ .emoji = "💬", .seconds = seconds } else null,
@@ -2399,6 +2583,8 @@ pub fn main(init: std.process.Init) !void {
             run_mode = .activity_hook;
         } else if (std.mem.eql(u8, arg, "subagents")) {
             run_mode = .subagents;
+        } else if (std.mem.eql(u8, arg, "auto-compact")) {
+            run_mode = .auto_compact_report;
         } else if (run_mode == .activity_hook and hook_event_arg == null) {
             hook_event_arg = arg;
         }
@@ -2419,7 +2605,7 @@ pub fn main(init: std.process.Init) !void {
             out.flush() catch {};
             return;
         },
-        .render, .activity_hook, .subagents => {},
+        .render, .activity_hook, .auto_compact_report, .subagents => {},
     }
     debug_mode = debug_mode or envFlag(init.environ_map.get("STATUSLINE_DEBUG"));
     const env_debug_log_path = debugLogPath(init);
@@ -2450,6 +2636,11 @@ pub fn main(init: std.process.Init) !void {
         const stdout = &stdout_writer_wrapper.interface;
         stdout.print("{{}}\n", .{}) catch {};
         stdout.flush() catch {};
+        return;
+    }
+
+    if (run_mode == .auto_compact_report) {
+        recordAutoCompactReport(allocator, io, state_dir, input_json);
         return;
     }
 
@@ -2612,8 +2803,20 @@ pub fn main(init: std.process.Init) !void {
                     else
                         break :acw null;
                     defer allocator.free(settings_path);
-                    break :acw readAutoCompactWindowFromSettings(allocator, io, settings_path);
+                    const setting = readAutoCompactSetting(allocator, io, settings_path, model.id) orelse break :acw null;
+                    break :acw switch (setting) {
+                        .auto => null,
+                        .tokens => |tokens| tokens,
+                    };
                 },
+                // Claude Code compacts long-context models early unless told
+                // otherwise; producers that declare their own window or own
+                // their accounting keep the model window.
+                .unconfigured = if (input.auto_compact != null or is_agy) .model_window else .claude_code_default,
+                .reported = if (input.auto_compact != null or is_agy)
+                    null
+                else
+                    readAutoCompactState(allocator, io, state_dir, input.session_id),
                 .output_reserve = resolveOutputReserve(init.environ_map.get("CLAUDE_CODE_MAX_OUTPUT_TOKENS")),
             };
 
@@ -4866,4 +5069,113 @@ test "parseAutoCompactWindow accepts valid values and rejects the rest" {
     try std.testing.expectEqual(@as(?i64, null), parseAutoCompactWindow("99999"));
     try std.testing.expectEqual(@as(?i64, null), parseAutoCompactWindow("auto"));
     try std.testing.expectEqual(@as(?i64, null), parseAutoCompactWindow(""));
+}
+
+test "Claude Code's default compacts a 1M model at 400k" {
+    // Claude Code 2.1.334 falls back to a 400k window on long-context models
+    // when autoCompactWindow is unset or "auto"; 400k minus the 33k reserve.
+    const claude = ContextCeiling{ .unconfigured = .claude_code_default };
+    try std.testing.expectApproxEqAbs(@as(f64, 367_000.0), claude.tokens(1_000_000.0), 0.001);
+    // A 200k model has no early-compact default.
+    try std.testing.expectApproxEqAbs(@as(f64, 167_000.0), claude.tokens(200_000.0), 0.001);
+    // A configured window still wins over the default.
+    const configured = ContextCeiling{ .auto_compact_window = 600_000, .unconfigured = .claude_code_default };
+    try std.testing.expectApproxEqAbs(@as(f64, 567_000.0), configured.tokens(1_000_000.0), 0.001);
+}
+
+test "canonicalModelName folds dated, [1m], Bedrock and Vertex spellings" {
+    try std.testing.expectEqualStrings("claude-opus-5-5", canonicalModelName("claude-opus-5-5"));
+    try std.testing.expectEqualStrings("claude-opus-5-5", canonicalModelName("claude-opus-5-5[1m]"));
+    try std.testing.expectEqualStrings("claude-opus-5-5", canonicalModelName("claude-opus-5-5-20261101"));
+    try std.testing.expectEqualStrings("claude-opus-5-5", canonicalModelName("us.anthropic.claude-opus-5-5-20261101-v1:0"));
+    try std.testing.expectEqualStrings("claude-opus-5-5", canonicalModelName("claude-opus-5-5@20261101"));
+}
+
+fn testAutoCompactSetting(settings_json: []const u8, model_id: ?[]const u8) !?AutoCompactSetting {
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, settings_json, .{});
+    defer parsed.deinit();
+    return autoCompactSettingFor(parsed.value, model_id);
+}
+
+test "autoCompactSettingFor reads top-level, per-model, and auto values" {
+    const expectEqual = std.testing.expectEqual;
+    try expectEqual(@as(?AutoCompactSetting, null), try testAutoCompactSetting("{}", "claude-opus-5-5"));
+    try expectEqual(
+        @as(?AutoCompactSetting, .{ .tokens = 400_000 }),
+        try testAutoCompactSetting("{\"autoCompactWindow\":400000}", "claude-opus-5-5[1m]"),
+    );
+    try expectEqual(
+        @as(?AutoCompactSetting, .auto),
+        try testAutoCompactSetting("{\"autoCompactWindow\":\"auto\"}", "claude-opus-5-5"),
+    );
+    // Below the client's floor is ignored, as the client ignores it.
+    try expectEqual(@as(?AutoCompactSetting, null), try testAutoCompactSetting("{\"autoCompactWindow\":50000}", null));
+
+    // /autocompact saves per model; that entry replaces the top-level value.
+    const per_model =
+        \\{"autoCompactWindow":300000,"modelSettings":{
+        \\  "claude-fable-5-1":{"effortLevel":"high"},
+        \\  "claude-opus-5-5":{"autoCompactWindow":500000}}}
+    ;
+    try expectEqual(@as(?AutoCompactSetting, .{ .tokens = 500_000 }), try testAutoCompactSetting(per_model, "claude-opus-5-5[1m]"));
+    try expectEqual(@as(?AutoCompactSetting, .{ .tokens = 300_000 }), try testAutoCompactSetting(per_model, "claude-fable-5-1"));
+    try expectEqual(@as(?AutoCompactSetting, .{ .tokens = 300_000 }), try testAutoCompactSetting(per_model, null));
+
+    // An exact key beats a canonical match.
+    const exact =
+        \\{"modelSettings":{"claude-opus-5-5":{"autoCompactWindow":500000},
+        \\  "claude-opus-5-5[1m]":{"autoCompactWindow":"auto"}}}
+    ;
+    try expectEqual(@as(?AutoCompactSetting, .auto), try testAutoCompactSetting(exact, "claude-opus-5-5[1m]"));
+}
+
+test "a reported auto-compact threshold is the ceiling" {
+    // The client's own threshold wins over every fallback, including a
+    // configured window and the long-context default.
+    const reported = ContextCeiling{
+        .auto_compact_window = 600_000,
+        .unconfigured = .claude_code_default,
+        .reported = .{ .enabled = true, .threshold = 487_000 },
+    };
+    try std.testing.expectApproxEqAbs(@as(f64, 487_000.0), reported.tokens(1_000_000.0), 0.001);
+    // Auto-compact off: the gauge is the share of the whole window.
+    const disabled = ContextCeiling{ .unconfigured = .claude_code_default, .reported = .{ .enabled = false } };
+    try std.testing.expectApproxEqAbs(@as(f64, 1_000_000.0), disabled.tokens(1_000_000.0), 0.001);
+    // Enabled with no threshold leaves the fallback resolution in force.
+    const partial = ContextCeiling{ .unconfigured = .claude_code_default, .reported = .{ .enabled = true } };
+    try std.testing.expectApproxEqAbs(@as(f64, 367_000.0), partial.tokens(1_000_000.0), 0.001);
+}
+
+test "an auto-compact report round-trips through session state" {
+    const allocator = std.testing.allocator;
+    const tmp_path = try std.fmt.allocPrint(allocator, "/tmp/agent-statusline-compact-test-{x}", .{std.testing.random_seed});
+    defer allocator.free(tmp_path);
+    const io = std.testing.io;
+    defer std.Io.Dir.deleteTree(std.Io.Dir.cwd(), io, tmp_path) catch {};
+
+    try std.testing.expectEqual(@as(?AutoCompactState, null), readAutoCompactState(allocator, io, tmp_path, "sid-compact"));
+
+    recordAutoCompactReport(allocator, io, tmp_path,
+        \\{"session_id":"sid-compact","auto_compact":{"enabled":true,"threshold":367000}}
+    );
+    try std.testing.expectEqual(
+        @as(?AutoCompactState, .{ .enabled = true, .threshold = 367_000 }),
+        readAutoCompactState(allocator, io, tmp_path, "sid-compact"),
+    );
+    // Another session sees nothing of it.
+    try std.testing.expectEqual(@as(?AutoCompactState, null), readAutoCompactState(allocator, io, tmp_path, "sid-other"));
+
+    recordAutoCompactReport(allocator, io, tmp_path,
+        \\{"session_id":"sid-compact","auto_compact":{"enabled":false}}
+    );
+    try std.testing.expectEqual(
+        @as(?AutoCompactState, .{ .enabled = false }),
+        readAutoCompactState(allocator, io, tmp_path, "sid-compact"),
+    );
+    // A malformed report leaves the stored state intact.
+    recordAutoCompactReport(allocator, io, tmp_path, "{\"session_id\":\"sid-compact\"}");
+    try std.testing.expectEqual(
+        @as(?AutoCompactState, .{ .enabled = false }),
+        readAutoCompactState(allocator, io, tmp_path, "sid-compact"),
+    );
 }

@@ -34,6 +34,7 @@ zig build -Doptimize=ReleaseFast
 - Ignores unknown JSON fields (`ignore_unknown_fields = true`).
 - On parse failure, prints minimal fallback (`~`) instead of crashing.
 - `statusline subagents` renders Claude Code agent-panel rows for the plugin's `hooks/agent-row.ts` mod (and the deprecated `subagentStatusLine` setting): one `{"id","content"}` JSON line per task; on parse failure it prints nothing, which keeps Claude Code's default rows.
+- `statusline auto-compact` records Claude Code's own auto-compact threshold, reported by the plugin's `hooks/auto-compact.ts` mod, as per-session state that render mode uses as the gauge ceiling.
 - Optional debug mode appends diagnostics to `/tmp/statusline-debug.log`.
 
 ## Data Sources
