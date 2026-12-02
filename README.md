@@ -71,6 +71,19 @@ counts down to the exact point Claude Code compacts, including served
 defaults and `/autocompact` changes the statusline payload does not carry.
 Without the plugin the gauge derives the threshold from env and settings.
 
+Its `hooks/footer.ts` mod reports the footer's width to `statusline footer`,
+so on a narrow terminal the line shortens the path, session name and time
+instead of being cut, and wraps to a second line when that is still too wide:
+
+```text
+wide     aem5/s14.g9302@~/alleneubank/agent-statusline [main] ██░ 🎭🔵 1h $6.1 💤12/01 22:07
+medium   aem5/s14@~/a/agent-statusline [main] ██░ 🎭🔵 1h $6.1 💤22:07
+narrow   aem5/s14@~/a/agent-statusline [main]
+         ██░ 🎭🔵 1h $6.1 💤22:07
+```
+
+A resize shows at the next statusline refresh.
+
 Claude Code deprecated the `subagentStatusLine` setting in favor of mods; remove
 it once the plugin is enabled, or both draw the row and the mod wins.
 

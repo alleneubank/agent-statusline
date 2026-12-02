@@ -796,11 +796,11 @@ const default_debug_log_path: []const u8 = "/tmp/statusline-debug.log";
 
 const version_string: []const u8 = @import("build_options").version;
 
-/// How one invocation behaves. `render`, `activity_hook`,
-/// `auto_compact_report`, and `subagents` consume stdin; `version` and `help` must not, because they are typed at a
+/// How one invocation behaves. `render`, `activity_hook`, `session_report`,
+/// and `subagents` consume stdin; `version` and `help` must not, because they are typed at a
 /// terminal where nothing will ever arrive on fd 0 and the read would hang
 /// forever.
-const RunMode = enum { render, activity_hook, auto_compact_report, subagents, version, help };
+const RunMode = enum { render, activity_hook, session_report, subagents, version, help };
 
 /// Claim an argument as a mode-selecting flag, or return null to leave it for
 /// the render-mode parser. Kept separate from the argument loop so the claimed
@@ -821,11 +821,15 @@ const help_text: []const u8 =
     \\  statusline subagents              Render Claude Code subagent panel rows.
     \\  statusline auto-compact           Record Claude Code's auto-compact
     \\                                    threshold for a session.
+    \\  statusline footer                 Record the width Claude Code's footer
+    \\                                    gives a session's status line.
     \\  statusline --version, -V          Print the version and exit.
     \\  statusline --help, -h             Print this help and exit.
     \\
     \\Render mode reads one JSON payload on stdin and writes one line to stdout.
     \\It never fails the line: missing data hides a segment rather than erroring.
+    \\With the bundled Claude Code plugin, the line fits the footer's width: it
+    \\shortens the path, session name and time, then wraps to a second line.
     \\
     \\Subagents mode is the command for Claude Code's subagentStatusLine setting.
     \\It reads the tasks payload on stdin and writes one {"id","content"} JSON
@@ -1924,29 +1928,60 @@ const AutoCompactState = struct {
     threshold: ?i64 = null,
 };
 
-/// What the plugin's mod sends `statusline auto-compact` on stdin.
-const AutoCompactReport = struct {
-    session_id: []const u8,
-    auto_compact: AutoCompactState,
+/// The footer row Claude Code draws the status line in, as its mods API
+/// reports it (`ui.render` `StatusLine` props). The statusline payload carries
+/// no width, so this is what lets the line fit instead of being cut.
+const FooterSize = struct {
+    columns: u16,
+    /// Rows the footer grants the status line; 1 forbids wrapping.
+    max_rows: u8,
 };
 
-fn autoCompactStatePath(allocator: Allocator, state_dir: []const u8, session_id: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(allocator, "{s}/{x}.auto-compact.json", .{ state_dir, activitySessionHash(session_id) });
+/// A per-session fact the plugin's mod reports and render mode reads. Each kind
+/// is one subcommand, one typed value, and one state file; adding a kind adds a
+/// case here and nowhere else.
+const SessionReport = enum {
+    auto_compact,
+    footer,
+
+    fn fromArg(arg: []const u8) ?SessionReport {
+        if (std.mem.eql(u8, arg, "auto-compact")) return .auto_compact;
+        if (std.mem.eql(u8, arg, "footer")) return .footer;
+        return null;
+    }
+
+    fn Value(comptime self: SessionReport) type {
+        return switch (self) {
+            .auto_compact => AutoCompactState,
+            .footer => FooterSize,
+        };
+    }
+
+    /// The stdin shape: `{"session_id": "...", "<kind>": <value>}`.
+    fn Message(comptime self: SessionReport) type {
+        return switch (self) {
+            .auto_compact => struct { session_id: []const u8, auto_compact: AutoCompactState },
+            .footer => struct { session_id: []const u8, footer: FooterSize },
+        };
+    }
+
+    fn fileSuffix(comptime self: SessionReport) []const u8 {
+        return switch (self) {
+            .auto_compact => "auto-compact",
+            .footer => "footer",
+        };
+    }
+};
+
+fn sessionReportPath(allocator: Allocator, comptime kind: SessionReport, state_dir: []const u8, session_id: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(allocator, "{s}/{x}." ++ kind.fileSuffix() ++ ".json", .{ state_dir, activitySessionHash(session_id) });
 }
 
-fn parseAutoCompactState(allocator: Allocator, content: []const u8) ?AutoCompactState {
-    const parsed = json.parseFromSlice(AutoCompactState, allocator, content, .{
-        .ignore_unknown_fields = true,
-    }) catch return null;
-    defer parsed.deinit();
-    return parsed.value;
-}
-
-fn readAutoCompactState(allocator: Allocator, io: std.Io, state_dir: ?[]const u8, session_id: ?[]const u8) ?AutoCompactState {
+fn readSessionReport(comptime kind: SessionReport, allocator: Allocator, io: std.Io, state_dir: ?[]const u8, session_id: ?[]const u8) ?kind.Value() {
     const dir = state_dir orelse return null;
     const id = session_id orelse return null;
     if (id.len == 0) return null;
-    const path = autoCompactStatePath(allocator, dir, id) catch return null;
+    const path = sessionReportPath(allocator, kind, dir, id) catch return null;
     defer allocator.free(path);
 
     var file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch return null;
@@ -1955,14 +1990,20 @@ fn readAutoCompactState(allocator: Allocator, io: std.Io, state_dir: ?[]const u8
     var file_reader = file.readerStreaming(io, &file_buffer);
     const content = readAllAlloc(allocator, &file_reader.interface) catch return null;
     defer allocator.free(content);
-    return parseAutoCompactState(allocator, content);
+
+    const parsed = json.parseFromSlice(kind.Value(), allocator, content, .{
+        .ignore_unknown_fields = true,
+    }) catch return null;
+    defer parsed.deinit();
+    return parsed.value;
 }
 
-/// Store a reported auto-compact state for the render path. Written to a
-/// temporary file and renamed, so a concurrent render never reads half of it.
-fn recordAutoCompactReport(allocator: Allocator, io: std.Io, state_dir: ?[]const u8, report_json: []const u8) void {
+/// Store a reported value for the render path. Written to a temporary file and
+/// renamed, so a concurrent render never reads half of it; a malformed report
+/// leaves the stored value intact.
+fn recordSessionReport(comptime kind: SessionReport, allocator: Allocator, io: std.Io, state_dir: ?[]const u8, report_json: []const u8) void {
     const dir = state_dir orelse return;
-    const parsed = json.parseFromSlice(AutoCompactReport, allocator, report_json, .{
+    const parsed = json.parseFromSlice(kind.Message(), allocator, report_json, .{
         .ignore_unknown_fields = true,
     }) catch return;
     defer parsed.deinit();
@@ -1970,7 +2011,7 @@ fn recordAutoCompactReport(allocator: Allocator, io: std.Io, state_dir: ?[]const
     if (report.session_id.len == 0) return;
 
     std.Io.Dir.cwd().createDirPath(io, dir) catch return;
-    const path = autoCompactStatePath(allocator, dir, report.session_id) catch return;
+    const path = sessionReportPath(allocator, kind, dir, report.session_id) catch return;
     defer allocator.free(path);
     const tmp_path = std.fmt.allocPrint(allocator, "{s}.tmp.{d}", .{ path, currentUnixSeconds() }) catch return;
     defer allocator.free(tmp_path);
@@ -1981,7 +2022,7 @@ fn recordAutoCompactReport(allocator: Allocator, io: std.Io, state_dir: ?[]const
         var file_buffer: [256]u8 = undefined;
         var file_writer = file.writer(io, &file_buffer);
         const writer = &file_writer.interface;
-        json.Stringify.value(report.auto_compact, .{}, writer) catch return;
+        json.Stringify.value(@field(report, @tagName(kind)), .{}, writer) catch return;
         writer.writeAll("\n") catch return;
         writer.flush() catch return;
     }
@@ -1997,10 +2038,16 @@ fn activityDisplay(state: ActivityState) ?struct { emoji: []const u8, seconds: i
     };
 }
 
-fn formatActivityTime(writer: anytype, state: ?ActivityState) !bool {
+fn formatActivityTime(writer: anytype, state: ?ActivityState, detail: Detail) !bool {
     const s = state orelse return false;
     const display = activityDisplay(s) orelse return false;
-    const label = formatLocalEventTime(display.seconds);
+    const stamp = formatLocalEventTime(display.seconds);
+    // "MM/DD HH:MM"; compact keeps the time, since a stale date is rare and
+    // the time is what tells a glance how long ago.
+    const label: []const u8 = switch (detail) {
+        .full => &stamp,
+        .compact => stamp[6..],
+    };
     try writer.print(" {s}{s}{s}{s}", .{ display.emoji, colors.light_gray, label, colors.reset });
     return true;
 }
@@ -2168,6 +2215,17 @@ const max_path_segments = 5;
 /// Backstop cap (display chars) for the zmx session name after leaf dedupe
 const max_zmx_display = 16;
 
+/// How much of each segment a layout spends. `compact` is what the line falls
+/// back to when the full form does not fit the footer (see `arrangeLine`).
+const Detail = enum { full, compact };
+
+/// Depth cap for a compact path: the first segment, one middle, and the tail.
+const max_path_segments_compact = 3;
+
+/// Cap for a compact zmx session name, after its leaf dedupe and its cut at the
+/// first '.' (`s14.g9302` -> `s14`).
+const max_zmx_display_compact = 8;
+
 fn isPlumbingSegment(segment: []const u8) bool {
     for (plumbing_segments) |p| {
         if (std.mem.eql(u8, segment, p)) return true;
@@ -2222,8 +2280,9 @@ fn fishSegment(allocator: Allocator, segment: []const u8) ![]const u8 {
 /// highlight_trailing is the number of trailing segments covered by the git
 /// branch (see branchPathMatch); they render full and green since they stand
 /// in for the branch display. 0 means no branch match (leaf still renders
-/// full, uncolored).
-fn formatPathShort(allocator: Allocator, writer: anytype, path: []const u8, home: []const u8, highlight_trailing: usize) !void {
+/// full, uncolored). `compact` crushes every middle segment and caps depth at
+/// `max_path_segments_compact`, so short paths shrink too.
+fn formatPathShort(allocator: Allocator, writer: anytype, path: []const u8, home: []const u8, highlight_trailing: usize, detail: Detail) !void {
     var display_path = path;
     var has_home = false;
 
@@ -2258,8 +2317,14 @@ fn formatPathShort(allocator: Allocator, writer: anytype, path: []const u8, home
     defer allocator.free(keep);
     @memset(keep, true);
 
-    // Short paths render untouched; elision only pays off at depth.
-    if (n > 3) {
+    // Short paths render untouched at full detail; elision only pays off at
+    // depth. Compact detail elides at any depth.
+    const elide = n > 3 or detail == .compact;
+    const segment_cap: usize = switch (detail) {
+        .full => max_path_segments,
+        .compact => max_path_segments_compact,
+    };
+    if (elide) {
         for (segments.items[0..tail_start], 0..) |segment, i| {
             if (isPlumbingSegment(segment)) keep[i] = false;
         }
@@ -2269,8 +2334,8 @@ fn formatPathShort(allocator: Allocator, writer: anytype, path: []const u8, home
 
         // Depth cap: drop middles oldest-first, but never the first segment
         // (anchors where the path lives) or the tail.
-        if (kept > max_path_segments) {
-            var to_drop = kept - max_path_segments;
+        if (kept > segment_cap) {
+            var to_drop = kept - segment_cap;
             var i: usize = 1;
             while (to_drop > 0 and i < tail_start) : (i += 1) {
                 if (keep[i]) {
@@ -2298,7 +2363,7 @@ fn formatPathShort(allocator: Allocator, writer: anytype, path: []const u8, home
             } else {
                 try writer.print("{s}", .{segment});
             }
-        } else if (n <= 3) {
+        } else if (!elide) {
             try writer.print("{s}", .{segment});
         } else {
             const abbreviated = try fishSegment(allocator, segment);
@@ -2383,7 +2448,7 @@ fn writeLocationPrefix(writer: anytype, host: []const u8, session: []const u8, t
 /// is leaf-deduped against the worktree name already shown on the path (a
 /// session that just repeats the leaf collapses to nothing, leaving `host@`)
 /// and capped at max_zmx_display.
-fn renderLocationPrefix(writer: anytype, current_dir: ?[]const u8, zmx_session: ?[]const u8) !void {
+fn renderLocationPrefix(writer: anytype, current_dir: ?[]const u8, zmx_session: ?[]const u8, detail: Detail) !void {
     var host_buf: [std.posix.HOST_NAME_MAX]u8 = undefined;
     const host = getShortHostname(&host_buf);
 
@@ -2393,16 +2458,168 @@ fn renderLocationPrefix(writer: anytype, current_dir: ?[]const u8, zmx_session: 
         if (zmx.len > 0) {
             const leaf = if (current_dir) |dir| getLastPathSegment(dir) else "";
             const deduped = dedupeZmxSession(zmx, leaf);
-            if (deduped.len > max_zmx_display) {
-                session = truncateUtf8(deduped, max_zmx_display - 1);
+            const name: []const u8, const cap: usize = switch (detail) {
+                .full => .{ deduped, max_zmx_display },
+                .compact => .{ deduped[0 .. std.mem.indexOfScalar(u8, deduped, '.') orelse deduped.len], max_zmx_display_compact },
+            };
+            if (name.len > cap) {
+                session = truncateUtf8(name, cap - 1);
                 truncated = true;
             } else {
-                session = deduped;
+                session = name;
             }
         }
     }
 
     try writeLocationPrefix(writer, host, session, truncated);
+}
+
+/// One rendering of the line at one detail level, in its three runs: the
+/// location, the session state (each segment opens with its own space), and
+/// the activity time that ends the line.
+const LineParts = struct {
+    location: []const u8,
+    session: []const u8,
+    tail: []const u8,
+
+    fn singleWidth(self: LineParts) usize {
+        return displayWidth(self.location) + displayWidth(self.session) + displayWidth(self.tail);
+    }
+};
+
+const LineLayouts = struct { full: LineParts, compact: LineParts };
+
+/// Fit the line to the footer: the full line when it fits, else the compact
+/// line, else the compact line wrapped after the location. Without a footer
+/// size (any producer but Claude Code with the plugin) the full single line is
+/// written, as before footer reports existed. A footer that grants one row
+/// never wraps; Claude Code cuts what does not fit.
+fn arrangeLine(writer: anytype, layouts: LineLayouts, footer: ?FooterSize) !void {
+    const size = footer orelse return writeSingleLine(writer, layouts.full);
+    // `columns` is already the row's usable width, Claude Code's indent outside it.
+    const usable: usize = size.columns;
+    if (layouts.full.singleWidth() <= usable) return writeSingleLine(writer, layouts.full);
+    if (layouts.compact.singleWidth() <= usable or size.max_rows < 2) return writeSingleLine(writer, layouts.compact);
+
+    const compact = layouts.compact;
+    try writer.writeAll(compact.location);
+    const second = std.mem.trimStart(u8, compact.session, " ");
+    const tail = if (second.len == 0) std.mem.trimStart(u8, compact.tail, " ") else compact.tail;
+    if (second.len == 0 and tail.len == 0) return;
+    try writer.print("\n{s}{s}", .{ second, tail });
+}
+
+fn writeSingleLine(writer: anytype, parts: LineParts) !void {
+    try writer.print("{s}{s}{s}", .{ parts.location, parts.session, parts.tail });
+}
+
+/// Terminal columns `text` occupies: SGR escapes take none, wide characters
+/// take two. Wide covers every emoji the renderer prints (East Asian Width W,
+/// plus VS16 widening the character before it) and the CJK blocks a path or
+/// branch name can carry. It only steers the layout choice; a miss leaves the
+/// line one column off, never broken.
+fn displayWidth(text: []const u8) usize {
+    var width: usize = 0;
+    var previous: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        if (text[i] == 0x1b) {
+            // CSI: ESC [ parameters... final byte in 0x40..0x7E.
+            i += 1;
+            if (i < text.len and text[i] == '[') {
+                i += 1;
+                while (i < text.len and !(text[i] >= 0x40 and text[i] <= 0x7e)) i += 1;
+            }
+            i += 1;
+            continue;
+        }
+        const len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+        const end = @min(i + len, text.len);
+        const cp = std.unicode.utf8Decode(text[i..end]) catch text[i];
+        i = end;
+        const cells = codepointWidth(cp);
+        if (cp == 0xfe0f) {
+            // VS16 asks for emoji presentation: the character before it is wide.
+            width += 2 -| previous;
+            previous = 2;
+            continue;
+        }
+        width += cells;
+        previous = cells;
+    }
+    return width;
+}
+
+fn codepointWidth(cp: u21) usize {
+    if (cp < 0x20) return 0;
+    if (cp == 0x200d or (cp >= 0xfe00 and cp <= 0xfe0f)) return 0;
+    const is_wide = switch (cp) {
+        0x1100...0x115f, 0x2e80...0x303e, 0x3041...0x33ff, 0x3400...0x4dbf, 0x4e00...0x9fff, 0xa000...0xa4cf, 0xac00...0xd7a3, 0xf900...0xfaff, 0xff00...0xff60, 0xffe0...0xffe6 => true,
+        0x231a, 0x231b, 0x23e9...0x23ec, 0x23f0, 0x23f3, 0x25fd, 0x25fe, 0x2614, 0x2615, 0x2648...0x2653, 0x267f, 0x2693, 0x26a1, 0x26aa, 0x26ab, 0x26bd, 0x26be, 0x26c4, 0x26c5, 0x26ce, 0x26d4, 0x26ea, 0x26f2, 0x26f3, 0x26f5, 0x26fa, 0x26fd, 0x2705, 0x270a, 0x270b, 0x2728, 0x274c, 0x274e, 0x2753...0x2755, 0x2757, 0x2795...0x2797, 0x27b0, 0x27bf, 0x2b1b, 0x2b1c, 0x2b50, 0x2b55 => true,
+        // Emoji blocks, minus the text-presentation symbols in them the
+        // renderer prints (🛡 shield).
+        0x1f6e1 => false,
+        0x1f300...0x1f64f, 0x1f680...0x1f6e0, 0x1f6e2...0x1f6ff, 0x1f900...0x1f9ff, 0x1fa70...0x1faff, 0x1f7e0...0x1f7eb, 0x1f004, 0x1f0cf, 0x1f18e, 0x1f191...0x1f19a, 0x20000...0x3fffd => true,
+        else => false,
+    };
+    return if (is_wide) 2 else 1;
+}
+
+/// Git facts for the location segment, read once per render.
+const LocationGit = struct {
+    branch: []const u8,
+    /// Trailing path segments the branch name covers (see branchPathMatch).
+    branch_match: usize,
+    status: GitStatus,
+};
+
+/// Everything the location segment shows: `host/session@path [branch status]`.
+const LocationFacts = struct {
+    current_dir: ?[]const u8,
+    zmx_session: ?[]const u8,
+    home: []const u8,
+    git: ?LocationGit,
+};
+
+/// Write the location segment at a detail level. Pure formatting over facts
+/// already gathered, so both levels cost no extra subprocesses.
+fn writeLocation(allocator: Allocator, writer: anytype, facts: LocationFacts, detail: Detail) !void {
+    // Shell-prompt-style location prefix `host/session@` in front of the path:
+    // host cyan (the machine you must not mistake), zmx session + `@` joiner
+    // gray. Folds "which host" and "which zmx session" into the location token.
+    try renderLocationPrefix(writer, facts.current_dir, facts.zmx_session, detail);
+
+    // Path renders cyan, continuing from the prefix's reset.
+    try writer.print("{s}", .{colors.cyan});
+    const dir = facts.current_dir orelse {
+        try writer.print("~{s}", .{colors.reset});
+        return;
+    };
+    const branch_match = if (facts.git) |g| g.branch_match else 0;
+    // Branch-covered trailing segments render green in place of a bracket display.
+    try formatPathShort(allocator, writer, dir, facts.home, branch_match, detail);
+
+    const git = facts.git orelse {
+        try writer.print("{s}", .{colors.reset});
+        return;
+    };
+    const show_branch = git.branch_match == 0 and git.branch.len > 0;
+    const has_status = !git.status.isEmpty();
+    if (!show_branch and !has_status) {
+        try writer.print("{s}", .{colors.reset});
+        return;
+    }
+    try writer.print(" {s}{s}[", .{ colors.reset, colors.green });
+    if (show_branch) {
+        const abbrev_branch = try abbreviateBranch(allocator, git.branch);
+        defer allocator.free(abbrev_branch);
+        try writer.print("{s}", .{abbrev_branch});
+    }
+    if (has_status) {
+        if (show_branch) try writer.print(" ", .{});
+        try git.status.format(writer);
+    }
+    try writer.print("]{s}", .{colors.reset});
 }
 
 /// Check if directory is a git repository
@@ -2572,6 +2789,7 @@ pub fn main(init: std.process.Init) !void {
 
     var run_mode: RunMode = .render;
     var hook_event_arg: ?[]const u8 = null;
+    var report_kind: SessionReport = .auto_compact;
     var debug_mode = false;
     while (args.next()) |arg| {
         if (cliFlagMode(arg)) |mode| {
@@ -2583,8 +2801,9 @@ pub fn main(init: std.process.Init) !void {
             run_mode = .activity_hook;
         } else if (std.mem.eql(u8, arg, "subagents")) {
             run_mode = .subagents;
-        } else if (std.mem.eql(u8, arg, "auto-compact")) {
-            run_mode = .auto_compact_report;
+        } else if (SessionReport.fromArg(arg)) |kind| {
+            run_mode = .session_report;
+            report_kind = kind;
         } else if (run_mode == .activity_hook and hook_event_arg == null) {
             hook_event_arg = arg;
         }
@@ -2605,7 +2824,7 @@ pub fn main(init: std.process.Init) !void {
             out.flush() catch {};
             return;
         },
-        .render, .activity_hook, .auto_compact_report, .subagents => {},
+        .render, .activity_hook, .session_report, .subagents => {},
     }
     debug_mode = debug_mode or envFlag(init.environ_map.get("STATUSLINE_DEBUG"));
     const env_debug_log_path = debugLogPath(init);
@@ -2639,8 +2858,10 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    if (run_mode == .auto_compact_report) {
-        recordAutoCompactReport(allocator, io, state_dir, input_json);
+    if (run_mode == .session_report) {
+        switch (report_kind) {
+            inline else => |kind| recordSessionReport(kind, allocator, io, state_dir, input_json),
+        }
         return;
     }
 
@@ -2697,73 +2918,40 @@ pub fn main(init: std.process.Init) !void {
     };
     const activity_state = readActivityStateForInput(allocator, io, state_dir, input);
 
-    // Use a single buffer for the entire output
-    var output_buf: [1024]u8 = undefined;
-    var writer = std.Io.Writer.fixed(&output_buf);
-
-    // Build statusline directly into the buffer
-
-    // Handle workspace directory
+    // Location facts are gathered once: the git calls are the only
+    // subprocesses on the render path, and both detail levels share them.
     const current_dir = if (input.workspace) |ws| ws.current_dir else null;
-
-    // Shell-prompt-style location prefix `host/session@` in front of the path:
-    // host cyan (the machine you must not mistake), zmx session + `@` joiner
-    // gray. Folds "which host" and "which zmx session" into the location token.
-    try renderLocationPrefix(&writer, current_dir, zmx_session);
-
-    // Path renders cyan, continuing from the prefix's reset.
-    try writer.print("{s}", .{colors.cyan});
-    if (current_dir == null) {
-        try writer.print("~{s}", .{colors.reset});
-    } else {
-        // Check git status first to determine if we should highlight trailing path segments
-        const is_git = isGitRepo(allocator, io, current_dir.?);
-        var branch_match: usize = 0;
-        var branch: []const u8 = "";
-        var owns_branch = false;
-
-        if (is_git) {
-            branch = try getGitBranch(allocator, io, current_dir.?);
-            owns_branch = true;
-            branch_match = branchPathMatch(branch, current_dir.?);
-        }
-        defer if (owns_branch) allocator.free(branch);
-
-        // Format path; branch-covered trailing segments render green in place
-        // of a bracket display
-        try formatPathShort(allocator, &writer, current_dir.?, home, branch_match);
-
-        // Handle git status display
-        if (is_git) {
-            const git_status = try getGitStatus(allocator, io, current_dir.?);
-
-            // Determine what to show in brackets
-            const show_branch = branch_match == 0 and branch.len > 0;
-            const has_status = !git_status.isEmpty();
-
-            // Only show brackets if there's something to display
-            if (show_branch or has_status) {
-                try writer.print(" {s}{s}[", .{ colors.reset, colors.green });
-
-                if (show_branch) {
-                    const abbrev_branch = try abbreviateBranch(allocator, branch);
-                    defer allocator.free(abbrev_branch);
-                    try writer.print("{s}", .{abbrev_branch});
-                }
-
-                if (has_status) {
-                    if (show_branch) try writer.print(" ", .{});
-                    try git_status.format(&writer);
-                }
-
-                try writer.print("]{s}", .{colors.reset});
-            } else {
-                try writer.print("{s}", .{colors.reset});
-            }
-        } else {
-            try writer.print("{s}", .{colors.reset});
+    var git: ?LocationGit = null;
+    if (current_dir) |dir| {
+        if (isGitRepo(allocator, io, dir)) {
+            const branch = try getGitBranch(allocator, io, dir);
+            git = .{
+                .branch = branch,
+                .branch_match = branchPathMatch(branch, dir),
+                .status = try getGitStatus(allocator, io, dir),
+            };
         }
     }
+    defer if (git) |g| allocator.free(g.branch);
+    const location: LocationFacts = .{
+        .current_dir = current_dir,
+        .zmx_session = zmx_session,
+        .home = home,
+        .git = git,
+    };
+
+    var location_full_buf: [512]u8 = undefined;
+    var location_full = std.Io.Writer.fixed(&location_full_buf);
+    try writeLocation(allocator, &location_full, location, .full);
+    var location_compact_buf: [512]u8 = undefined;
+    var location_compact = std.Io.Writer.fixed(&location_compact_buf);
+    try writeLocation(allocator, &location_compact, location, .compact);
+
+    // Session state: every segment after the location, each opening with its
+    // own space. Only the activity time differs between detail levels, so the
+    // rest is written once.
+    var session_buf: [768]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&session_buf);
 
     _ = try formatCodexGoal(&writer, input);
     _ = try formatPermissionMode(&writer, input);
@@ -2816,7 +3004,7 @@ pub fn main(init: std.process.Init) !void {
                 .reported = if (input.auto_compact != null or is_agy)
                     null
                 else
-                    readAutoCompactState(allocator, io, state_dir, input.session_id),
+                    readSessionReport(.auto_compact, allocator, io, state_dir, input.session_id),
                 .output_reserve = resolveOutputReserve(init.environ_map.get("CLAUDE_CODE_MAX_OUTPUT_TOKENS")),
             };
 
@@ -2886,10 +3074,25 @@ pub fn main(init: std.process.Init) !void {
 
     // Activity is hook-owned so prompt and idle timestamps reflect actual
     // lifecycle transitions instead of incidental status payload changes.
-    _ = try formatActivityTime(&writer, activity_state);
+    var activity_full_buf: [64]u8 = undefined;
+    var activity_full = std.Io.Writer.fixed(&activity_full_buf);
+    _ = try formatActivityTime(&activity_full, activity_state, .full);
+    var activity_compact_buf: [64]u8 = undefined;
+    var activity_compact = std.Io.Writer.fixed(&activity_compact_buf);
+    _ = try formatActivityTime(&activity_compact, activity_state, .compact);
+
+    // Claude Code only: the footer size comes from the plugin's mod. Other
+    // producers report none and keep the full single line.
+    const footer = if (input.isAntigravity()) null else readSessionReport(.footer, allocator, io, state_dir, input.session_id);
+    var output_buf: [2048]u8 = undefined;
+    var output_writer = std.Io.Writer.fixed(&output_buf);
+    try arrangeLine(&output_writer, .{
+        .full = .{ .location = location_full.buffered(), .session = writer.buffered(), .tail = activity_full.buffered() },
+        .compact = .{ .location = location_compact.buffered(), .session = writer.buffered(), .tail = activity_compact.buffered() },
+    }, footer);
 
     // Output the complete statusline at once
-    const output = writer.buffered();
+    const output = output_writer.buffered();
 
     // Debug logging
     appendDebug(io, debug_log_path, "Output: {s}", .{output});
@@ -3469,7 +3672,7 @@ test "formatPathShort with long path" {
     var buf: [256]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buf);
 
-    try formatPathShort(allocator, &writer, "/Users/test/0xbigboss/canton-network/canton-foundation/decentralized-canton-sync/token-standard", "", 0);
+    try formatPathShort(allocator, &writer, "/Users/test/0xbigboss/canton-network/canton-foundation/decentralized-canton-sync/token-standard", "", 0, .full);
 
     const result = writer.buffered();
     try std.testing.expect(result.len < 50);
@@ -3481,7 +3684,7 @@ test "formatPathShort with short path" {
     var buf: [256]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buf);
 
-    try formatPathShort(allocator, &writer, "/home/user/project", "", 0);
+    try formatPathShort(allocator, &writer, "/home/user/project", "", 0, .full);
     try std.testing.expectEqualStrings("/home/user/project", writer.buffered());
 }
 
@@ -3490,7 +3693,7 @@ test "formatPathShort with highlighted last segment" {
     var buf: [256]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buf);
 
-    try formatPathShort(allocator, &writer, "/home/user/feature-branch", "", 1);
+    try formatPathShort(allocator, &writer, "/home/user/feature-branch", "", 1, .full);
     const result = writer.buffered();
     // Should contain green color code before "feature-branch"
     try std.testing.expect(std.mem.indexOf(u8, result, colors.green) != null);
@@ -3504,7 +3707,7 @@ test "formatPathShort drops worktree plumbing segments" {
 
     // Real layout: <repo>.worktrees/.bare/.claude/worktrees/<leaf>
     // The .bare/.claude/worktrees run coalesces into a single ellipsis
-    try formatPathShort(allocator, &writer, "/Users/test/0xsend/canton-monorepo.worktrees/.bare/.claude/worktrees/prf-onboarding-hardening", "", 0);
+    try formatPathShort(allocator, &writer, "/Users/test/0xsend/canton-monorepo.worktrees/.bare/.claude/worktrees/prf-onboarding-hardening", "", 0, .full);
     try std.testing.expectEqualStrings("/U/t/0xs/c-m/…/prf-onboarding-hardening", writer.buffered());
 }
 
@@ -3515,7 +3718,7 @@ test "formatPathShort caps segment depth" {
 
     // 7 real segments, no plumbing: middles drop oldest-first to the cap,
     // keeping the first segment as anchor
-    try formatPathShort(allocator, &writer, "/Users/test/0xbigboss/canton-network/canton-foundation/decentralized-canton-sync/token-standard", "", 0);
+    try formatPathShort(allocator, &writer, "/Users/test/0xbigboss/canton-network/canton-foundation/decentralized-canton-sync/token-standard", "", 0, .full);
     try std.testing.expectEqualStrings("/U/…/c-n/c-f/d-c-s/token-standard", writer.buffered());
 }
 
@@ -3526,7 +3729,7 @@ test "formatPathShort highlights branch-covered tail segments" {
 
     // Branch "bb/720-testnet-enablement" covers the last two segments; both
     // render full and green (no abbreviation of the branch display)
-    try formatPathShort(allocator, &writer, "/Users/test/canton-data-api.worktrees/bb/720-testnet-enablement", "", 2);
+    try formatPathShort(allocator, &writer, "/Users/test/canton-data-api.worktrees/bb/720-testnet-enablement", "", 2, .full);
     const result = writer.buffered();
     const expected = "/U/t/c-d-a/" ++ colors.green ++ "bb" ++ colors.cyan ++ "/" ++ colors.green ++ "720-testnet-enablement" ++ colors.cyan;
     try std.testing.expectEqualStrings(expected, result);
@@ -3538,7 +3741,7 @@ test "formatPathShort fish-style middles" {
     var writer = std.Io.Writer.fixed(&buf);
 
     // Deep paths crush every middle to one char per part; leaf stays full
-    try formatPathShort(allocator, &writer, "/0xbigboss/0xsend/some-repo/sub/leaf-dir", "", 0);
+    try formatPathShort(allocator, &writer, "/0xbigboss/0xsend/some-repo/sub/leaf-dir", "", 0, .full);
     try std.testing.expectEqualStrings("/0xb/0xs/s-r/s/leaf-dir", writer.buffered());
 }
 
@@ -4953,7 +5156,7 @@ test "formatActivityTime renders working prompt timestamp" {
         .state = .working,
         .last_prompt_at = 0,
         .updated_at = 0,
-    });
+    }, .full);
     try std.testing.expect(result);
 
     const label = formatLocalEventTime(0);
@@ -4972,7 +5175,7 @@ test "formatActivityTime renders idle timestamp" {
         .last_prompt_at = 0,
         .idle_since = 60,
         .updated_at = 60,
-    });
+    }, .full);
     try std.testing.expect(result);
 
     const label = formatLocalEventTime(60);
@@ -5153,29 +5356,127 @@ test "an auto-compact report round-trips through session state" {
     const io = std.testing.io;
     defer std.Io.Dir.deleteTree(std.Io.Dir.cwd(), io, tmp_path) catch {};
 
-    try std.testing.expectEqual(@as(?AutoCompactState, null), readAutoCompactState(allocator, io, tmp_path, "sid-compact"));
+    try std.testing.expectEqual(@as(?AutoCompactState, null), readSessionReport(.auto_compact, allocator, io, tmp_path, "sid-compact"));
 
-    recordAutoCompactReport(allocator, io, tmp_path,
+    recordSessionReport(.auto_compact, allocator, io, tmp_path,
         \\{"session_id":"sid-compact","auto_compact":{"enabled":true,"threshold":367000}}
     );
     try std.testing.expectEqual(
         @as(?AutoCompactState, .{ .enabled = true, .threshold = 367_000 }),
-        readAutoCompactState(allocator, io, tmp_path, "sid-compact"),
+        readSessionReport(.auto_compact, allocator, io, tmp_path, "sid-compact"),
     );
     // Another session sees nothing of it.
-    try std.testing.expectEqual(@as(?AutoCompactState, null), readAutoCompactState(allocator, io, tmp_path, "sid-other"));
+    try std.testing.expectEqual(@as(?AutoCompactState, null), readSessionReport(.auto_compact, allocator, io, tmp_path, "sid-other"));
 
-    recordAutoCompactReport(allocator, io, tmp_path,
+    recordSessionReport(.auto_compact, allocator, io, tmp_path,
         \\{"session_id":"sid-compact","auto_compact":{"enabled":false}}
     );
     try std.testing.expectEqual(
         @as(?AutoCompactState, .{ .enabled = false }),
-        readAutoCompactState(allocator, io, tmp_path, "sid-compact"),
+        readSessionReport(.auto_compact, allocator, io, tmp_path, "sid-compact"),
     );
     // A malformed report leaves the stored state intact.
-    recordAutoCompactReport(allocator, io, tmp_path, "{\"session_id\":\"sid-compact\"}");
+    recordSessionReport(.auto_compact, allocator, io, tmp_path, "{\"session_id\":\"sid-compact\"}");
     try std.testing.expectEqual(
         @as(?AutoCompactState, .{ .enabled = false }),
-        readAutoCompactState(allocator, io, tmp_path, "sid-compact"),
+        readSessionReport(.auto_compact, allocator, io, tmp_path, "sid-compact"),
     );
+}
+
+test "displayWidth skips SGR and counts emoji as two columns" {
+    try std.testing.expectEqual(@as(usize, 4), displayWidth("\x1b[36maem5\x1b[0m"));
+    // Gauge blocks are one column each; the model glyph and effort dot two.
+    try std.testing.expectEqual(@as(usize, 3 + 1 + 2 + 2), displayWidth("██░ 🎭🔵"));
+    // The shield is text presentation; VS16 widens the sun.
+    try std.testing.expectEqual(@as(usize, 1), displayWidth("🛡"));
+    try std.testing.expectEqual(@as(usize, 2), displayWidth("☀️"));
+    try std.testing.expectEqual(@as(usize, 4), displayWidth("日本"));
+}
+
+fn testArrange(buf: []u8, footer: ?FooterSize) ![]const u8 {
+    var writer = std.Io.Writer.fixed(buf);
+    try arrangeLine(&writer, .{
+        // 20 + 10 + 6 = 36 columns full; 12 + 10 + 5 = 27 compact.
+        .full = .{ .location = "host@~/long/location", .session = " ██░ 🎭 1h", .tail = " 12:34" },
+        .compact = .{ .location = "host@~/l/loc", .session = " ██░ 🎭 1h", .tail = " 1234" },
+    }, footer);
+    return writer.buffered();
+}
+
+test "arrangeLine fits full, then compact, then wraps" {
+    var buf: [256]u8 = undefined;
+    // No footer report: the full single line, whatever its width.
+    try std.testing.expectEqualStrings("host@~/long/location ██░ 🎭 1h 12:34", try testArrange(&buf, null));
+    // A line exactly as wide as the row fits.
+    try std.testing.expectEqualStrings("host@~/long/location ██░ 🎭 1h 12:34", try testArrange(&buf, .{ .columns = 36, .max_rows = 5 }));
+    try std.testing.expectEqualStrings("host@~/l/loc ██░ 🎭 1h 1234", try testArrange(&buf, .{ .columns = 35, .max_rows = 5 }));
+    try std.testing.expectEqualStrings("host@~/l/loc ██░ 🎭 1h 1234", try testArrange(&buf, .{ .columns = 27, .max_rows = 5 }));
+    // Narrower than the compact line: wrap after the location, no leading space.
+    try std.testing.expectEqualStrings("host@~/l/loc\n██░ 🎭 1h 1234", try testArrange(&buf, .{ .columns = 26, .max_rows = 5 }));
+    // One row granted: never wrap, the compact line is cut by the client.
+    try std.testing.expectEqualStrings("host@~/l/loc ██░ 🎭 1h 1234", try testArrange(&buf, .{ .columns = 20, .max_rows = 1 }));
+}
+
+test "arrangeLine wraps a tail-only session without a leading space" {
+    var buf: [128]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buf);
+    try arrangeLine(&writer, .{
+        .full = .{ .location = "host@~/a/very/long/location", .session = "", .tail = " 12:34" },
+        .compact = .{ .location = "host@~/a/v/location", .session = "", .tail = " 12:34" },
+    }, .{ .columns = 10, .max_rows = 3 });
+    try std.testing.expectEqualStrings("host@~/a/v/location\n12:34", writer.buffered());
+}
+
+test "compact path crushes short paths and caps depth at three" {
+    const allocator = std.testing.allocator;
+    var buf: [256]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buf);
+    try formatPathShort(allocator, &writer, "/home/user/alleneubank/agent-statusline", "/home/user", 0, .compact);
+    try std.testing.expectEqualStrings("~/a/agent-statusline", writer.buffered());
+
+    writer = std.Io.Writer.fixed(&buf);
+    try formatPathShort(allocator, &writer, "/home/user/alleneubank/0xsend/sendapp.worktrees/dev", "/home/user", 0, .compact);
+    try std.testing.expectEqualStrings("~/a/…/s/dev", writer.buffered());
+}
+
+test "compact location prefix cuts the zmx session at its first dot" {
+    var buf: [128]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buf);
+    try renderLocationPrefix(&writer, "/tmp/project", "s14.g9302", .compact);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "s14") != null);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "g9302") == null);
+
+    writer = std.Io.Writer.fixed(&buf);
+    try renderLocationPrefix(&writer, "/tmp/project", "s14.g9302", .full);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "s14.g9302") != null);
+}
+
+test "compact activity time drops the date" {
+    var buf: [128]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buf);
+    const state = ActivityState{ .state = .idle, .last_prompt_at = 0, .idle_since = 60, .updated_at = 60 };
+    _ = try formatActivityTime(&writer, state, .compact);
+    const label = formatLocalEventTime(60);
+    var expected_buf: [128]u8 = undefined;
+    var expected = std.Io.Writer.fixed(&expected_buf);
+    try expected.print(" 💤{s}{s}{s}", .{ colors.light_gray, label[6..], colors.reset });
+    try std.testing.expectEqualStrings(expected.buffered(), writer.buffered());
+}
+
+test "a footer report round-trips through session state" {
+    const allocator = std.testing.allocator;
+    const tmp_path = try std.fmt.allocPrint(allocator, "/tmp/agent-statusline-footer-test-{x}", .{std.testing.random_seed});
+    defer allocator.free(tmp_path);
+    const io = std.testing.io;
+    defer std.Io.Dir.deleteTree(std.Io.Dir.cwd(), io, tmp_path) catch {};
+
+    recordSessionReport(.footer, allocator, io, tmp_path,
+        \\{"session_id":"sid-footer","footer":{"columns":96,"max_rows":5}}
+    );
+    try std.testing.expectEqual(
+        @as(?FooterSize, .{ .columns = 96, .max_rows = 5 }),
+        readSessionReport(.footer, allocator, io, tmp_path, "sid-footer"),
+    );
+    // Kinds keep separate files.
+    try std.testing.expectEqual(@as(?AutoCompactState, null), readSessionReport(.auto_compact, allocator, io, tmp_path, "sid-footer"));
 }
