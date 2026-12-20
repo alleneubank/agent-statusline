@@ -823,6 +823,8 @@ const help_text: []const u8 =
     \\                                    threshold for a session.
     \\  statusline footer                 Record the width Claude Code's footer
     \\                                    gives a session's status line.
+    \\  statusline permission-mode        Record Claude Code's active permission
+    \\                                    mode for a session.
     \\  statusline --version, -V          Print the version and exit.
     \\  statusline --help, -h             Print this help and exit.
     \\
@@ -1619,7 +1621,7 @@ fn codexDisplay(approval_policy: ?[]const u8, sandbox_kind: ?[]const u8, permiss
     };
 }
 
-fn permissionDisplay(input: StatuslineInput) ?PermissionDisplay {
+fn permissionDisplay(input: StatuslineInput, reported_mode: ?[]const u8) ?PermissionDisplay {
     if (input.permissions) |permissions| {
         if (codexExplicitPermissionDisplay(permissions)) |display| return display;
     }
@@ -1642,18 +1644,22 @@ fn permissionDisplay(input: StatuslineInput) ?PermissionDisplay {
         // Hypothetical statusline support: this is not in Claude Code's
         // documented statusLine schema, but it keeps this renderer compatible
         // if a Claude producer supplies the same field seen in hook payloads.
-        return claudePermissionDisplay(mode);
+        if (mode.len > 0) return claudePermissionDisplay(mode);
     }
 
     if (input.cycle_mode) |mode| {
         if (mode.len > 0) return claudePermissionDisplay(mode);
     }
 
+    if (reported_mode) |mode| {
+        if (mode.len > 0) return claudePermissionDisplay(mode);
+    }
+
     return null;
 }
 
-fn formatPermissionMode(writer: anytype, input: StatuslineInput) !bool {
-    const display = permissionDisplay(input) orelse return false;
+fn formatPermissionMode(writer: anytype, input: StatuslineInput, reported_mode: ?[]const u8) !bool {
+    const display = permissionDisplay(input, reported_mode) orelse return false;
 
     try writer.print(" {s}🛡{s}", .{ display.color, colors.light_gray });
     try writePermissionDisplay(writer, display);
@@ -1937,16 +1943,53 @@ const FooterSize = struct {
     max_rows: u8,
 };
 
+/// Claude Code's active permission mode for a session, as its mods API reports
+/// it (`engine.mode`, e.g. `auto`, `bypassPermissions`, `plan`). Stored inline
+/// in a zero-initialized fixed buffer so `SessionReport` values carry no heap
+/// pointers that could dangle past `json.parseFromSlice`'s arena.
+const PermissionModeState = struct {
+    const max_len = 32;
+
+    buf: [max_len]u8 = @splat(0),
+    len: u8 = 0,
+
+    fn fromSlice(raw: []const u8) ?PermissionModeState {
+        if (raw.len == 0 or raw.len > max_len) return null;
+        for (raw) |byte| {
+            if (byte < 0x20 or byte == 0x7f) return null;
+        }
+        var state: PermissionModeState = .{ .len = @intCast(raw.len) };
+        @memcpy(state.buf[0..raw.len], raw);
+        return state;
+    }
+
+    fn slice(self: *const PermissionModeState) []const u8 {
+        return self.buf[0..self.len];
+    }
+
+    pub fn jsonParse(allocator: Allocator, source: anytype, options: json.ParseOptions) !PermissionModeState {
+        const Raw = struct { mode: []const u8 };
+        const raw = try json.innerParse(Raw, allocator, source, options);
+        return fromSlice(raw.mode) orelse error.InvalidCharacter;
+    }
+
+    pub fn jsonStringify(self: *const PermissionModeState, jw: anytype) !void {
+        try jw.write(.{ .mode = self.slice() });
+    }
+};
+
 /// A per-session fact the plugin's mod reports and render mode reads. Each kind
 /// is one subcommand, one typed value, and one state file; adding a kind adds a
 /// case here and nowhere else.
 const SessionReport = enum {
     auto_compact,
     footer,
+    permission_mode,
 
     fn fromArg(arg: []const u8) ?SessionReport {
         if (std.mem.eql(u8, arg, "auto-compact")) return .auto_compact;
         if (std.mem.eql(u8, arg, "footer")) return .footer;
+        if (std.mem.eql(u8, arg, "permission-mode")) return .permission_mode;
         return null;
     }
 
@@ -1954,6 +1997,7 @@ const SessionReport = enum {
         return switch (self) {
             .auto_compact => AutoCompactState,
             .footer => FooterSize,
+            .permission_mode => PermissionModeState,
         };
     }
 
@@ -1962,6 +2006,7 @@ const SessionReport = enum {
         return switch (self) {
             .auto_compact => struct { session_id: []const u8, auto_compact: AutoCompactState },
             .footer => struct { session_id: []const u8, footer: FooterSize },
+            .permission_mode => struct { session_id: []const u8, permission_mode: PermissionModeState },
         };
     }
 
@@ -1969,6 +2014,7 @@ const SessionReport = enum {
         return switch (self) {
             .auto_compact => "auto-compact",
             .footer => "footer",
+            .permission_mode => "permission-mode",
         };
     }
 };
@@ -2953,8 +2999,13 @@ pub fn main(init: std.process.Init) !void {
     var session_buf: [768]u8 = undefined;
     var writer = std.Io.Writer.fixed(&session_buf);
 
+    const reported_permission_mode = if (input.auto_compact == null and !input.isAntigravity())
+        readSessionReport(.permission_mode, allocator, io, state_dir, input.session_id)
+    else
+        null;
+
     _ = try formatCodexGoal(&writer, input);
-    _ = try formatPermissionMode(&writer, input);
+    _ = try formatPermissionMode(&writer, input, if (reported_permission_mode) |*pm| pm.slice() else null);
 
     // Add model display with gauge
     if (input.model) |model| {
@@ -3390,7 +3441,7 @@ test "Antigravity CLI payload fields trust producer percentage, cycle_mode, and 
 
     var perm_buf: [64]u8 = undefined;
     var perm_writer = std.Io.Writer.fixed(&perm_buf);
-    try std.testing.expect(try formatPermissionMode(&perm_writer, parsed.value));
+    try std.testing.expect(try formatPermissionMode(&perm_writer, parsed.value, null));
     try std.testing.expect(std.mem.indexOf(u8, perm_writer.buffered(), "🛡") != null);
     try std.testing.expect(std.mem.indexOf(u8, perm_writer.buffered(), "edits") != null);
 
@@ -4775,7 +4826,7 @@ test "formatPermissionMode renders Codex risk badges and hides missing modes" {
     var buf: [128]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buf);
 
-    const result = try formatPermissionMode(&writer, StatuslineInput{});
+    const result = try formatPermissionMode(&writer, StatuslineInput{}, null);
     try std.testing.expect(!result);
     try std.testing.expectEqualStrings("", writer.buffered());
 }
@@ -4788,7 +4839,7 @@ test "formatPermissionMode colors Codex and Claude modes" {
         const result = try formatPermissionMode(&writer, StatuslineInput{
             .approval_policy = "never",
             .sandbox_policy = json.Value{ .string = "danger-full-access" },
-        });
+        }, null);
         try std.testing.expect(result);
 
         var expected_buf: [128]u8 = undefined;
@@ -4812,7 +4863,7 @@ test "formatPermissionMode colors Codex and Claude modes" {
                 .network = "restricted",
                 .yolo = false,
             },
-        });
+        }, null);
         try std.testing.expect(result);
 
         var expected_buf: [128]u8 = undefined;
@@ -4833,7 +4884,7 @@ test "formatPermissionMode colors Codex and Claude modes" {
                 .network = "restricted",
                 .yolo = false,
             },
-        });
+        }, null);
         try std.testing.expect(result);
 
         var expected_buf: [128]u8 = undefined;
@@ -4849,7 +4900,7 @@ test "formatPermissionMode colors Codex and Claude modes" {
         const result = try formatPermissionMode(&writer, StatuslineInput{
             .approval_policy = "on-request",
             .sandbox_policy = json.Value{ .string = "read-only" },
-        });
+        }, null);
         try std.testing.expect(result);
 
         var expected_buf: [128]u8 = undefined;
@@ -4864,7 +4915,7 @@ test "formatPermissionMode colors Codex and Claude modes" {
 
         const result = try formatPermissionMode(&writer, StatuslineInput{
             .permission_mode = "bypassPermissions",
-        });
+        }, null);
         try std.testing.expect(result);
 
         var expected_buf: [128]u8 = undefined;
@@ -4887,7 +4938,7 @@ test "formatPermissionMode does not let partial top-level Codex fields mask nest
             .network = "enabled",
             .yolo = true,
         },
-    });
+    }, null);
     try std.testing.expect(result);
 
     var expected_buf: [128]u8 = undefined;
@@ -4915,7 +4966,7 @@ test "formatPermissionMode distinguishes active and next-turn Codex permissions"
                 .label = "YOLO",
             },
         },
-    });
+    }, null);
     try std.testing.expect(result);
 
     var expected_buf: [128]u8 = undefined;
@@ -5479,4 +5530,87 @@ test "a footer report round-trips through session state" {
     );
     // Kinds keep separate files.
     try std.testing.expectEqual(@as(?AutoCompactState, null), readSessionReport(.auto_compact, allocator, io, tmp_path, "sid-footer"));
+}
+
+test "a permission-mode report round-trips through session state and rejects invalid modes" {
+    const allocator = std.testing.allocator;
+    const tmp_path = try std.fmt.allocPrint(allocator, "/tmp/agent-statusline-perm-test-{x}", .{std.testing.random_seed});
+    defer allocator.free(tmp_path);
+    const io = std.testing.io;
+    defer std.Io.Dir.deleteTree(std.Io.Dir.cwd(), io, tmp_path) catch {};
+
+    try std.testing.expectEqual(@as(?PermissionModeState, null), readSessionReport(.permission_mode, allocator, io, tmp_path, "sid-perm"));
+
+    recordSessionReport(.permission_mode, allocator, io, tmp_path,
+        \\{"session_id":"sid-perm","permission_mode":{"mode":"auto"}}
+    );
+    const first = readSessionReport(.permission_mode, allocator, io, tmp_path, "sid-perm").?;
+    try std.testing.expectEqualStrings("auto", first.slice());
+    try std.testing.expectEqual(@as(?PermissionModeState, null), readSessionReport(.permission_mode, allocator, io, tmp_path, "sid-other"));
+    try std.testing.expectEqual(@as(?FooterSize, null), readSessionReport(.footer, allocator, io, tmp_path, "sid-perm"));
+
+    recordSessionReport(.permission_mode, allocator, io, tmp_path,
+        \\{"session_id":"sid-perm","permission_mode":{"mode":"bypassPermissions"}}
+    );
+    const second = readSessionReport(.permission_mode, allocator, io, tmp_path, "sid-perm").?;
+    try std.testing.expectEqualStrings("bypassPermissions", second.slice());
+
+    // Empty, control-byte, overlong, and malformed reports leave prior state intact.
+    for ([_][]const u8{
+        "{\"session_id\":\"sid-perm\",\"permission_mode\":{\"mode\":\"\"}}",
+        "{\"session_id\":\"sid-perm\",\"permission_mode\":{\"mode\":\"auto\\n\"}}",
+        "{\"session_id\":\"sid-perm\",\"permission_mode\":{\"mode\":\"012345678901234567890123456789012\"}}",
+        "{\"session_id\":\"sid-perm\"}",
+    }) |bad| {
+        recordSessionReport(.permission_mode, allocator, io, tmp_path, bad);
+        const kept = readSessionReport(.permission_mode, allocator, io, tmp_path, "sid-perm").?;
+        try std.testing.expectEqualStrings("bypassPermissions", kept.slice());
+    }
+}
+
+test "formatPermissionMode uses reported Claude mode only when payload omits permission fields" {
+    {
+        var buf: [128]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buf);
+        try std.testing.expect(try formatPermissionMode(&writer, StatuslineInput{}, "bypassPermissions"));
+
+        var expected_buf: [128]u8 = undefined;
+        var expected_writer = std.Io.Writer.fixed(&expected_buf);
+        try expected_writer.print(" {s}🛡{s}bypass{s}", .{ colors.red, colors.light_gray, colors.reset });
+        try std.testing.expectEqualStrings(expected_writer.buffered(), writer.buffered());
+    }
+    {
+        var buf: [128]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buf);
+        try std.testing.expect(try formatPermissionMode(&writer, StatuslineInput{}, "auto"));
+
+        var expected_buf: [128]u8 = undefined;
+        var expected_writer = std.Io.Writer.fixed(&expected_buf);
+        try expected_writer.print(" {s}🛡{s}auto{s}", .{ colors.yellow, colors.light_gray, colors.reset });
+        try std.testing.expectEqualStrings(expected_writer.buffered(), writer.buffered());
+    }
+    {
+        // Stdin permission_mode wins over a reported mode.
+        var buf: [128]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buf);
+        try std.testing.expect(try formatPermissionMode(&writer, StatuslineInput{ .permission_mode = "plan" }, "bypassPermissions"));
+
+        var expected_buf: [128]u8 = undefined;
+        var expected_writer = std.Io.Writer.fixed(&expected_buf);
+        try expected_writer.print(" {s}🛡{s}plan{s}", .{ colors.green, colors.light_gray, colors.reset });
+        try std.testing.expectEqualStrings(expected_writer.buffered(), writer.buffered());
+    }
+    {
+        // Codex payload permissions win over a reported mode.
+        var buf: [128]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buf);
+        try std.testing.expect(try formatPermissionMode(&writer, StatuslineInput{
+            .permissions = .{ .mode = "auto" },
+        }, "bypassPermissions"));
+
+        var expected_buf: [128]u8 = undefined;
+        var expected_writer = std.Io.Writer.fixed(&expected_buf);
+        try expected_writer.print(" {s}🛡{s}auto{s}", .{ colors.yellow, colors.light_gray, colors.reset });
+        try std.testing.expectEqualStrings(expected_writer.buffered(), writer.buffered());
+    }
 }

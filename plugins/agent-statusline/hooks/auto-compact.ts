@@ -15,21 +15,17 @@ import type { EngineInterface, On } from 'claude-code'
 let lastReport: string | undefined
 
 export function registerAutoCompact(on: On): void {
-  on('session.start', async ($, e, next) => {
-    const result = await next(e)
-    await report($)
-    return result
-  })
   // Fires after each main-thread turn, which is where a model switch or
-  // /autocompact change first takes effect.
+  // /autocompact change first takes effect. Initial startup reporting is driven
+  // from register.ts's single `session.start` hook.
   on('session.measure', async ($, e, next) => {
     const result = await next(e)
-    await report($)
+    await reportAutoCompact($)
     return result
   })
 }
 
-async function report($: EngineInterface): Promise<void> {
+export async function reportAutoCompact($: EngineInterface): Promise<void> {
   const bin = (await $.env.get('AGENT_STATUSLINE_BIN')) || 'statusline'
   try {
     // `summary` estimates locally: no token-count API call.
