@@ -133,6 +133,15 @@ def exercise(binary: Path, baseline: Path | None, root: Path) -> None:
     })
     require_tokens("Claude exact context/cost/lines", render(claude),
                    ("nested", "[topic", "35.9%", "🎭", "🟡", "🛡plan", "2m", "$1.3", "+17", "-3"))
+    claude_no_stdin_perm = {k: v for k, v in claude.items() if k != "permission_mode"}
+    claude_no_stdin_perm["session_id"] = "smoke-claude-perm"
+    for reported_mode, expected_badge in (("auto", "🛡auto"), ("bypassPermissions", "🛡bypass")):
+        run([str(binary), "permission-mode"], root, env, json.dumps({
+            "session_id": "smoke-claude-perm",
+            "permission_mode": {"mode": reported_mode},
+        }))
+        require_tokens(f"Claude reported permission mode {reported_mode}",
+                       render(claude_no_stdin_perm), (expected_badge,))
     codex = json.loads((REPO / "test" / "codex.json").read_text())
     codex["workspace"] = {"current_dir": str(workspace)}
     codex["permissions"] = {"mode": "auto", "next_turn": {"mode": "full-access"}}

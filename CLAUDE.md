@@ -36,6 +36,7 @@ zig build -Doptimize=ReleaseFast
 - `statusline subagents` renders Claude Code agent-panel rows for the plugin's `hooks/agent-row.ts` mod (and the deprecated `subagentStatusLine` setting): one `{"id","content"}` JSON line per task; on parse failure it prints nothing, which keeps Claude Code's default rows.
 - `statusline auto-compact` records Claude Code's own auto-compact threshold, reported by the plugin's `hooks/auto-compact.ts` mod, as per-session state that render mode uses as the gauge ceiling.
 - `statusline footer` records the footer width the plugin's `hooks/footer.ts` mod reports; render mode then fits the line to it (compact, then two lines). Without a report the line is the full single line.
+- `statusline permission-mode` records Claude Code's active permission mode (`engine.mode`), reported by the plugin's `hooks/permission-mode.ts` mod, as per-session state that render mode uses when stdin omits permission fields.
 - Optional debug mode appends diagnostics to `/tmp/statusline-debug.log`.
 
 ## Data Sources
