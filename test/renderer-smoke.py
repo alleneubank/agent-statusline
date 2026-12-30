@@ -194,7 +194,7 @@ def exercise(binary: Path, baseline: Path | None, root: Path) -> None:
     def render_waiting() -> str:
         return run([str(binary), "--debug"], root, env, json.dumps(session))
 
-    for content, sign in (("3\n", "❓3 waiting "), ("2", "❓2 waiting "), ("9999\n", "❓9999 waiting ")):
+    for content, sign in (("3\n", "❓3 waiting · "), ("2", "❓2 waiting · "), ("9999\n", "❓9999 waiting · ")):
         waiting.write_text(content)
         output = render_waiting()
         if not ANSI.sub("", output).startswith(sign) or not output.endswith(nothing_waiting):
@@ -203,7 +203,7 @@ def exercise(binary: Path, baseline: Path | None, root: Path) -> None:
     run([str(binary), "footer"], root, env, json.dumps(
         {"session_id": "smoke-waiting", "footer": {"columns": 20, "max_rows": 5}}))
     narrow = ANSI.sub("", render_waiting())
-    if not narrow.startswith("❓3") or narrow.count("❓3") != 1 or "🎭" not in narrow:
+    if not narrow.startswith("❓3 waiting\n") or narrow.count("❓3") != 1 or "🎭" not in narrow:
         raise AssertionError(f"narrow count: {narrow!r}")
     next(state.glob("*.footer.json")).unlink()
     print("PASS questions waiting lead the line, wide and narrow")
