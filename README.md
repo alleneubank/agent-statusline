@@ -19,6 +19,8 @@ A fast, single-line status renderer for command-backed agent statusline payloads
 - Reasoning effort renders as an emoji dot dial after the model glyph, graded by compute burn: ⚫ minimal, ⚪ low, 🔵 medium, 🟡 high, 🟠 xhigh, 🔴 max, 🟣 ultra. An emoji badge aligns with the emoji model glyph beside it (partial-height block glyphs read as floating next to baseline-bound text). Claude Code's structured `effort.level` field is preferred, followed by Antigravity CLI's `model.effort`, then Codex's model-with-reasoning display name (`gpt-5.6-sol xhigh`). Unset (`none`/`default`) or unknown effort hides the badge. Codex Fast mode adds `🚀` after the effort dial when the structured `service_tier` is `priority` or `fast`; payloads from older Codex versions fall back to an exact service-tier token in `model.display_name`. Other models and tiers remain unmarked.
 - Activity display is hook-owned: the `agent-statusline` plugin records `UserPromptSubmit` (and Antigravity's `PreInvocation`) as `💬 MM/DD HH:MM` and `Stop` as `💤 MM/DD HH:MM` under `STATUSLINE_STATE_DIR`, `XDG_STATE_HOME/agent-statusline`, or `~/.local/state/agent-statusline`.
 
+- `❓3 waiting` at the start of the line means that three questions wait for your answer (`❓3` where space is short). See [Questions waiting](#questions-waiting).
+
 See [`SPEC.md`](SPEC.md) for the full contract (requirements, invariants, segment rules).
 
 ## Build
@@ -255,6 +257,32 @@ printf '{"session_id":"demo","hook_event_name":"UserPromptSubmit"}' \
 
 Hook mode always prints `{}` and exits 0. It ignores unknown JSON fields, writes
 only neutral per-session state, and fails open when state cannot be written.
+
+## Questions waiting
+
+Any program that collects questions for you can show their number in every
+status line on the machine. It writes the number to `questions-waiting` in the
+state directory (`STATUSLINE_STATE_DIR`, else `$XDG_STATE_HOME/agent-statusline`,
+else `~/.local/state/agent-statusline`), through a temporary file and a rename:
+
+```bash
+dir="${STATUSLINE_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/agent-statusline}"
+echo 3 > "$dir/questions-waiting.tmp" && mv "$dir/questions-waiting.tmp" "$dir/questions-waiting"
+```
+
+```text
+wide     ❓3 waiting laptop@~/projects/website [main] ██░ 🎭🔵 1h $6.1
+narrow   ❓3 laptop@~/p/website [main]
+         ██░ 🎭🔵 1h $6.1
+```
+
+The number is 1 to 9999. `0`, no file, or anything else shows nothing. There is
+one number for the machine, so if several programs collect questions, one of them
+must write the total.
+
+A change shows when a session next refreshes its status line. Claude Code does
+that on activity, so an idle session keeps the old number. To update idle
+sessions too, set `refreshInterval` (in seconds) in the `statusLine` setting.
 
 ## Debug capture
 

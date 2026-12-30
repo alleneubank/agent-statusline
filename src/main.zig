@@ -833,6 +833,12 @@ const help_text: []const u8 =
     \\With the bundled Claude Code plugin, the line fits the footer's width: it
     \\shortens the path, session name and time, then wraps to a second line.
     \\
+    \\Questions waiting:
+    \\  "❓3 waiting" at the start of the line (❓3 where space is short) means
+    \\  that three questions wait for your answer. Any program may set it, by
+    \\  replacing the file questions-waiting in the state dir with a number from
+    \\  1 to 9999. 0, no file, or anything else shows nothing.
+    \\
     \\Subagents mode is the command for Claude Code's subagentStatusLine setting.
     \\It reads the tasks payload on stdin and writes one {"id","content"} JSON
     \\line per task it can render; a task it cannot render keeps Claude Code's
@@ -876,7 +882,9 @@ const help_text: []const u8 =
     \\  STATUSLINE_CAPTURE_DIR           Directory to dump the raw stdin payload
     \\                                   to, as input.json. The fastest way to
     \\                                   see exactly what a producer sent.
-    \\  STATUSLINE_STATE_DIR             Activity state dir.
+    \\  STATUSLINE_STATE_DIR             State dir for activity and the questions
+    \\                                   waiting; defaults to agent-statusline in
+    \\                                   $XDG_STATE_HOME or ~/.local/state.
     \\
 ;
 
@@ -2077,6 +2085,44 @@ fn recordSessionReport(comptime kind: SessionReport, allocator: Allocator, io: s
     };
 }
 
+/// How many questions wait for the person's answer, as one decimal number any
+/// program may write. It belongs to the machine, not to a session, so every
+/// status line shows the same count.
+const questions_waiting_file = "questions-waiting";
+
+/// Digits accepted in that file; a longer number is a broken file, not a count.
+const questions_waiting_digits_max = 4;
+
+fn parseQuestionsWaiting(content: []const u8) ?u16 {
+    const digits = if (std.mem.endsWith(u8, content, "\n")) content[0 .. content.len - 1] else content;
+    if (digits.len == 0 or digits.len > questions_waiting_digits_max) return null;
+    for (digits) |byte| {
+        if (!isDigit(byte)) return null;
+    }
+    const count = std.fmt.parseInt(u16, digits, 10) catch return null;
+    return if (count == 0) null else count;
+}
+
+fn readQuestionsWaiting(allocator: Allocator, io: std.Io, state_dir: ?[]const u8) ?u16 {
+    const dir = state_dir orelse return null;
+    const path = std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir, questions_waiting_file }) catch return null;
+    defer allocator.free(path);
+    // One byte more than the longest valid content, so an oversized file reads
+    // as too long instead of as a number cut short.
+    var buffer: [questions_waiting_digits_max + "\n".len + 1]u8 = undefined;
+    const content = std.Io.Dir.cwd().readFile(io, path, &buffer) catch return null;
+    return parseQuestionsWaiting(content);
+}
+
+fn formatQuestionsWaiting(writer: anytype, count: ?u16, detail: Detail) !void {
+    const waiting = count orelse return;
+    const word: []const u8 = switch (detail) {
+        .full => " waiting",
+        .compact => "",
+    };
+    try writer.print("❓{s}{d}{s}{s}", .{ colors.yellow, waiting, word, colors.reset });
+}
+
 fn activityDisplay(state: ActivityState) ?struct { emoji: []const u8, seconds: i64 } {
     return switch (state.state) {
         .working => if (state.last_prompt_at) |seconds| .{ .emoji = "💬", .seconds = seconds } else null,
@@ -2520,35 +2566,54 @@ fn renderLocationPrefix(writer: anytype, current_dir: ?[]const u8, zmx_session: 
     try writeLocationPrefix(writer, host, session, truncated);
 }
 
-/// One rendering of the line at one detail level, in its three runs: the
-/// location, the session state (each segment opens with its own space), and
-/// the activity time that ends the line.
+/// One rendering of the line at one detail level, in its four runs: the
+/// questions waiting (empty when none do), the location, the session state
+/// (each segment opens with its own space), and the activity time that ends
+/// the line.
 const LineParts = struct {
+    waiting: []const u8,
     location: []const u8,
     session: []const u8,
     tail: []const u8,
 
+    /// Between the count and what follows it; nothing when no count shows.
+    fn waitingSeparator(self: LineParts) []const u8 {
+        return if (self.waiting.len == 0) "" else " ";
+    }
+
+    fn firstRowWidth(self: LineParts) usize {
+        return displayWidth(self.waiting) + self.waitingSeparator().len + displayWidth(self.location);
+    }
+
     fn singleWidth(self: LineParts) usize {
-        return displayWidth(self.location) + displayWidth(self.session) + displayWidth(self.tail);
+        return self.firstRowWidth() + displayWidth(self.session) + displayWidth(self.tail);
     }
 };
 
 const LineLayouts = struct { full: LineParts, compact: LineParts };
 
-/// Fit the line to the footer: the full line when it fits, else the compact
-/// line, else the compact line wrapped after the location. Without a footer
-/// size (any producer but Claude Code with the plugin) the full single line is
-/// written, as before footer reports existed. A footer that grants one row
-/// never wraps; Claude Code cuts what does not fit.
+/// Fit the line to the footer: the full line when it fits, else the full line
+/// with the short count, else the compact line, else the compact line wrapped
+/// after the location. The count always comes first, where no cut reaches it,
+/// and takes a row of its own rather than push the location past the edge.
+/// Without a footer size (any producer but Claude Code with the plugin) the
+/// full single line is written, as before footer reports existed. A footer
+/// that grants one row never wraps; Claude Code cuts what does not fit.
 fn arrangeLine(writer: anytype, layouts: LineLayouts, footer: ?FooterSize) !void {
     const size = footer orelse return writeSingleLine(writer, layouts.full);
     // `columns` is already the row's usable width, Claude Code's indent outside it.
     const usable: usize = size.columns;
-    if (layouts.full.singleWidth() <= usable) return writeSingleLine(writer, layouts.full);
-    if (layouts.compact.singleWidth() <= usable or size.max_rows < 2) return writeSingleLine(writer, layouts.compact);
-
     const compact = layouts.compact;
-    try writer.writeAll(compact.location);
+    var full_short_count = layouts.full;
+    full_short_count.waiting = compact.waiting;
+    for ([_]LineParts{ layouts.full, full_short_count, compact }) |parts| {
+        if (parts.singleWidth() <= usable) return writeSingleLine(writer, parts);
+    }
+    if (size.max_rows < 2) return writeSingleLine(writer, compact);
+
+    const count_has_own_row = compact.waiting.len > 0 and compact.firstRowWidth() > usable and size.max_rows >= 3;
+    const separator = if (count_has_own_row) "\n" else compact.waitingSeparator();
+    try writer.print("{s}{s}{s}", .{ compact.waiting, separator, compact.location });
     const second = std.mem.trimStart(u8, compact.session, " ");
     const tail = if (second.len == 0) std.mem.trimStart(u8, compact.tail, " ") else compact.tail;
     if (second.len == 0 and tail.len == 0) return;
@@ -2556,7 +2621,7 @@ fn arrangeLine(writer: anytype, layouts: LineLayouts, footer: ?FooterSize) !void
 }
 
 fn writeSingleLine(writer: anytype, parts: LineParts) !void {
-    try writer.print("{s}{s}{s}", .{ parts.location, parts.session, parts.tail });
+    try writer.print("{s}{s}{s}{s}{s}", .{ parts.waiting, parts.waitingSeparator(), parts.location, parts.session, parts.tail });
 }
 
 /// Terminal columns `text` occupies: SGR escapes take none, wide characters
@@ -3132,14 +3197,22 @@ pub fn main(init: std.process.Init) !void {
     var activity_compact = std.Io.Writer.fixed(&activity_compact_buf);
     _ = try formatActivityTime(&activity_compact, activity_state, .compact);
 
+    const questions_waiting = readQuestionsWaiting(allocator, io, state_dir);
+    var waiting_full_buf: [64]u8 = undefined;
+    var waiting_full = std.Io.Writer.fixed(&waiting_full_buf);
+    try formatQuestionsWaiting(&waiting_full, questions_waiting, .full);
+    var waiting_compact_buf: [64]u8 = undefined;
+    var waiting_compact = std.Io.Writer.fixed(&waiting_compact_buf);
+    try formatQuestionsWaiting(&waiting_compact, questions_waiting, .compact);
+
     // Claude Code only: the footer size comes from the plugin's mod. Other
     // producers report none and keep the full single line.
     const footer = if (input.isAntigravity()) null else readSessionReport(.footer, allocator, io, state_dir, input.session_id);
     var output_buf: [2048]u8 = undefined;
     var output_writer = std.Io.Writer.fixed(&output_buf);
     try arrangeLine(&output_writer, .{
-        .full = .{ .location = location_full.buffered(), .session = writer.buffered(), .tail = activity_full.buffered() },
-        .compact = .{ .location = location_compact.buffered(), .session = writer.buffered(), .tail = activity_compact.buffered() },
+        .full = .{ .waiting = waiting_full.buffered(), .location = location_full.buffered(), .session = writer.buffered(), .tail = activity_full.buffered() },
+        .compact = .{ .waiting = waiting_compact.buffered(), .location = location_compact.buffered(), .session = writer.buffered(), .tail = activity_compact.buffered() },
     }, footer);
 
     // Output the complete statusline at once
@@ -5445,13 +5518,65 @@ test "displayWidth skips SGR and counts emoji as two columns" {
 }
 
 fn testArrange(buf: []u8, footer: ?FooterSize) ![]const u8 {
+    return testArrangeWaiting(buf, null, footer);
+}
+
+fn testArrangeWaiting(buf: []u8, questions_waiting: ?u16, footer: ?FooterSize) ![]const u8 {
+    var waiting_full_buf: [64]u8 = undefined;
+    var waiting_full = std.Io.Writer.fixed(&waiting_full_buf);
+    try formatQuestionsWaiting(&waiting_full, questions_waiting, .full);
+    var waiting_compact_buf: [64]u8 = undefined;
+    var waiting_compact = std.Io.Writer.fixed(&waiting_compact_buf);
+    try formatQuestionsWaiting(&waiting_compact, questions_waiting, .compact);
     var writer = std.Io.Writer.fixed(buf);
     try arrangeLine(&writer, .{
         // 20 + 10 + 6 = 36 columns full; 12 + 10 + 5 = 27 compact.
-        .full = .{ .location = "host@~/long/location", .session = " ██░ 🎭 1h", .tail = " 12:34" },
-        .compact = .{ .location = "host@~/l/loc", .session = " ██░ 🎭 1h", .tail = " 1234" },
+        .full = .{ .waiting = waiting_full.buffered(), .location = "host@~/long/location", .session = " ██░ 🎭 1h", .tail = " 12:34" },
+        .compact = .{ .waiting = waiting_compact.buffered(), .location = "host@~/l/loc", .session = " ██░ 🎭 1h", .tail = " 1234" },
     }, footer);
     return writer.buffered();
+}
+
+test "arrangeLine puts the questions waiting first and never cuts the location for them" {
+    const full = "❓\x1b[33m3 waiting\x1b[0m";
+    const short = "❓\x1b[33m3\x1b[0m";
+    var buf: [256]u8 = undefined;
+    // 12 columns of count before the 36 of the full line.
+    try std.testing.expectEqualStrings(full ++ " host@~/long/location ██░ 🎭 1h 12:34", try testArrangeWaiting(&buf, 3, null));
+    try std.testing.expectEqualStrings(full ++ " host@~/long/location ██░ 🎭 1h 12:34", try testArrangeWaiting(&buf, 3, .{ .columns = 48, .max_rows = 5 }));
+    // The word goes before the path shortens.
+    try std.testing.expectEqualStrings(short ++ " host@~/long/location ██░ 🎭 1h 12:34", try testArrangeWaiting(&buf, 3, .{ .columns = 47, .max_rows = 5 }));
+    try std.testing.expectEqualStrings(short ++ " host@~/long/location ██░ 🎭 1h 12:34", try testArrangeWaiting(&buf, 3, .{ .columns = 40, .max_rows = 5 }));
+    try std.testing.expectEqualStrings(short ++ " host@~/l/loc ██░ 🎭 1h 1234", try testArrangeWaiting(&buf, 3, .{ .columns = 39, .max_rows = 5 }));
+    try std.testing.expectEqualStrings(short ++ " host@~/l/loc\n██░ 🎭 1h 1234", try testArrangeWaiting(&buf, 3, .{ .columns = 30, .max_rows = 5 }));
+    // 4 + 12 columns no longer fit: the count moves to its own row, if there is one.
+    try std.testing.expectEqualStrings(short ++ "\nhost@~/l/loc\n██░ 🎭 1h 1234", try testArrangeWaiting(&buf, 3, .{ .columns = 15, .max_rows = 5 }));
+    try std.testing.expectEqualStrings(short ++ " host@~/l/loc\n██░ 🎭 1h 1234", try testArrangeWaiting(&buf, 3, .{ .columns = 15, .max_rows = 2 }));
+    try std.testing.expectEqualStrings(short ++ " host@~/l/loc ██░ 🎭 1h 1234", try testArrangeWaiting(&buf, 3, .{ .columns = 15, .max_rows = 1 }));
+}
+
+test "parseQuestionsWaiting accepts one short number and nothing else" {
+    const cases = [_]struct { content: []const u8, count: ?u16 }{
+        .{ .content = "3", .count = 3 },
+        .{ .content = "3\n", .count = 3 },
+        .{ .content = "9999\n", .count = 9999 },
+        .{ .content = "0\n", .count = null },
+        .{ .content = "", .count = null },
+        .{ .content = "\n", .count = null },
+        .{ .content = "3\n\n", .count = null },
+        .{ .content = " 3", .count = null },
+        .{ .content = "-3", .count = null },
+        .{ .content = "+3", .count = null },
+        .{ .content = "1_0", .count = null },
+        .{ .content = "3.5", .count = null },
+        .{ .content = "three", .count = null },
+        .{ .content = "\x1b[31m", .count = null },
+        .{ .content = "10000", .count = null },
+        .{ .content = "10000\n", .count = null },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(case.count, parseQuestionsWaiting(case.content));
+    }
 }
 
 test "arrangeLine fits full, then compact, then wraps" {
@@ -5472,8 +5597,8 @@ test "arrangeLine wraps a tail-only session without a leading space" {
     var buf: [128]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buf);
     try arrangeLine(&writer, .{
-        .full = .{ .location = "host@~/a/very/long/location", .session = "", .tail = " 12:34" },
-        .compact = .{ .location = "host@~/a/v/location", .session = "", .tail = " 12:34" },
+        .full = .{ .waiting = "", .location = "host@~/a/very/long/location", .session = "", .tail = " 12:34" },
+        .compact = .{ .waiting = "", .location = "host@~/a/v/location", .session = "", .tail = " 12:34" },
     }, .{ .columns = 10, .max_rows = 3 });
     try std.testing.expectEqualStrings("host@~/a/v/location\n12:34", writer.buffered());
 }
