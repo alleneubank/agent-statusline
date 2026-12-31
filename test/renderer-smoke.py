@@ -186,6 +186,40 @@ def exercise(binary: Path, baseline: Path | None, root: Path) -> None:
         raise AssertionError("Malformed activity was not hidden")
     print("PASS malformed activity hidden")
 
+    session = {"session_id": "smoke-waiting", "workspace": {"current_dir": str(workspace)},
+               "model": {"display_name": "Opus"}}
+    nothing_waiting = render(session)
+    waiting = state / "questions-waiting"
+
+    def render_waiting() -> str:
+        return run([str(binary), "--debug"], root, env, json.dumps(session))
+
+    for content, sign in (("3\n", "❓3 waiting · "), ("2", "❓2 waiting · "), ("9999\n", "❓9999 waiting · ")):
+        waiting.write_text(content)
+        output = render_waiting()
+        if not ANSI.sub("", output).startswith(sign) or not output.endswith(nothing_waiting):
+            raise AssertionError(f"count {content!r}: {output!r}")
+    waiting.write_text("3\n")
+    run([str(binary), "footer"], root, env, json.dumps(
+        {"session_id": "smoke-waiting", "footer": {"columns": 20, "max_rows": 5}}))
+    narrow = ANSI.sub("", render_waiting())
+    if not narrow.startswith("❓3 waiting\n") or narrow.count("❓3") != 1 or "🎭" not in narrow:
+        raise AssertionError(f"narrow count: {narrow!r}")
+    next(state.glob("*.footer.json")).unlink()
+    print("PASS questions waiting lead the line, wide and narrow")
+    for content in (b"0\n", b"", b"10000\n", b"9" * 1_000_000, b"-3\n", b"three\n", b"3\n4\n", b"\xff\xfe"):
+        waiting.write_bytes(content)
+        if render_waiting() != nothing_waiting:
+            raise AssertionError(f"count {content[:20]!r} changed the line")
+    waiting.unlink()
+    waiting.mkdir()
+    if render_waiting() != nothing_waiting:
+        raise AssertionError("A directory in the count's place changed the line")
+    waiting.rmdir()
+    if render_waiting() != nothing_waiting:
+        raise AssertionError("A missing count changed the line")
+    print("PASS zero, broken, oversized, and missing counts leave the line unchanged")
+
     # These are invocation traps, not simulations of either provider contract.
     # Even a provider exiting unsuccessfully must never be reached.
     calls = root / "provider-calls"
